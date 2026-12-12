@@ -206,13 +206,15 @@ async function loadFeatureSettings() {
 }
 async function saveFeatureSettings() {
   const contents = FEATURE_SETTING_KEYS
-    .filter(key => state.featureSettings[key])
-    .map(key => `${key}=true`)
+    .map(key => `${key}=${state.featureSettings[key] ? 'true' : 'false'}`)
     .join('\n') + '\n';
+  const tempPath = FEATURE_STATE_PATH + '.meowzygisk.tmp';
   const script = [
     'set -e',
     '/system/bin/mkdir -p /data/adb/treat_wheel',
-    `printf %s ${shellQuote(contents)} > ${shellQuote(FEATURE_STATE_PATH)}`,
+    `printf %s ${shellQuote(contents)} > ${shellQuote(tempPath)}`,
+    `/system/bin/chmod 0644 ${shellQuote(tempPath)}`,
+    `/system/bin/mv -f ${shellQuote(tempPath)} ${shellQuote(FEATURE_STATE_PATH)}`,
     `/system/bin/rm -f ${shellQuote(FEATURE_STATUS_PATH)}`
   ].join('; ');
   const result = await run('/system/bin/sh -c ' + shellQuote(script));
@@ -366,7 +368,7 @@ async function toggleMorpheModule(id) {
 }
 async function loadDebugState() {
   const [log, debugging] = await Promise.all([
-    run('[ -e /data/adb/rezygisk/log ]'),
+    run('[ -e /sdcard/log ]'),
     run('[ -e /data/adb/rezygisk/debugging ]')
   ]);
   state.debugEnabled = log.errno === 0;
@@ -485,7 +487,7 @@ async function refresh(includeStatic = false) {
       await Promise.all([loadRuntime(), loadVersion(), loadDeviceInfo(), loadDebugState(), loadFeatureSettings()]);
       staticInfoLoaded = true;
     } else {
-      await Promise.all([loadRuntime()]);
+      await Promise.all([loadRuntime(), state.featureSettingsLoaded ? null : loadFeatureSettings()]);
     }
     render();
   } catch (error) {
@@ -546,7 +548,7 @@ $('theme-toggle').addEventListener('click', cycleTheme);
 $('copy-report-btn').addEventListener('click', () => copyText(diagnosticReport()));
 $('copy-information-btn').addEventListener('click', () => copyText(diagnosticReport()));
 $('debug-toggle-btn').addEventListener('click', async () => {
-  const command = state.debugEnabled ? '/system/bin/rm -f /data/adb/rezygisk/log' : '/system/bin/touch /data/adb/rezygisk/log';
+  const command = state.debugEnabled ? '/system/bin/rm -f /sdcard/log' : '/system/bin/touch /sdcard/log';
   const result = await run(command);
   if (result.errno !== 0) {
     showToast(result.stderr?.trim() || t('actionFailed'));
