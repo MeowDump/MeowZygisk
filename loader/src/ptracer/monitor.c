@@ -841,30 +841,59 @@ void sigchld_listener_stop() {
   sigchld_process_count = 0;
 }
 
-static char pre_section[1024];
-static char post_section[1024];
+/* Whole module.prop is kept in these two sections, split around the
+   "description=" line that update_status replaces with a live status. */
+static char pre_section[4096];
+static char post_section[4096];
+
+/* Tracks whether both sections still hold the whole file. If a module.prop is
+   ever too large to fit, update_status leaves it untouched instead of rewriting
+   a truncated copy of it and losing keys. */
+static bool prop_sections_complete = true;
+
+/* Appends src to dst, stopping at the end of the buffer instead of writing past
+   it the way strcat does. Returns false when src had to be cut short. */
+static bool append_text(char *dst, size_t size, const char *src) {
+  size_t used = strlen(dst);
+  if (used + 1 >= size) return false;
+
+  size_t room = size - used - 1;
+  size_t len = strlen(src);
+  bool complete = len <= room;
+  if (!complete) len = room;
+
+  memcpy(dst + used, src, len);
+  dst[used + len] = '\0';
+
+  return complete;
+}
+
+#define APPEND_STATUS(text) (void) append_text(status_text, sizeof(status_text), text)
 
 #define WRITE_STATUS_ABI(suffix)                                                     \
   if (status ## suffix.supported) {                                                  \
-    strcat(status_text, "  |  Zygisk " # suffix "-bit: ");                           \
+    APPEND_STATUS("  |  Zygisk " # suffix "-bit: ");                                 \
                                                                                      \
-    if (tracing_state != TRACING) strcat(status_text, "❌");                         \
+    if (tracing_state != TRACING) APPEND_STATUS("❌");                               \
     else if (status ## suffix.zygote_injected)                                       \
-      strcat(status_text, "✅");                                                     \
-    else strcat(status_text, "⚠️");                                                  \
+      APPEND_STATUS("✅");                                                           \
+    else APPEND_STATUS("⚠️");                                                        \
                                                                                      \
     if (!status ## suffix.zygote_injected && !status ## suffix.daemon_running) {     \
       if (status ## suffix.daemon_error_info) {                                      \
-        strcat(status_text, "(ReZygiskd: ");                                         \
-        strcat(status_text, status ## suffix.daemon_error_info);                     \
-        strcat(status_text, ")");                                                    \
+        APPEND_STATUS("(ReZygiskd: ");                                               \
+        APPEND_STATUS(status ## suffix.daemon_error_info);                           \
+        APPEND_STATUS(")");                                                          \
       } else {                                                                       \
-        strcat(status_text, "(ReZygiskd: not running)");                             \
+        APPEND_STATUS("(ReZygiskd: not running)");                                   \
       }                                                                              \
     }                                                                                \
   }
 
 static bool update_status(const char *message) {
+  /* Rewriting the file from an incomplete snapshot would drop its keys. */
+  if (!prop_sections_complete) return false;
+
   FILE *prop = fopen("/data/adb/modules/rezygisk/module.prop", "w");
   if (prop == NULL) {
     PLOGE("failed to open prop");
@@ -997,19 +1026,39 @@ static bool prepare_environment() {
   }
 
   bool after_description = false;
+  /* Set while reading the rest of a description longer than the read buffer. */
+  bool skip_description_value = false;
 
   char line[1024];
   while (fgets(line, sizeof(line), orig_prop) != NULL) {
+    bool line_is_complete = strchr(line, '\n') != NULL;
+
     if (strncmp(line, "description=", strlen("description=")) == 0) {
-      strcat(pre_section, "description=");
-      strcat(post_section, line + strlen("description="));
+      skip_description_value = !line_is_complete;
+
+      if (!append_text(pre_section, sizeof(pre_section), "description=")) prop_sections_complete = false;
+      /* The previous value is dropped on purpose: keeping it prepended the old
+         status to the new one at every boot, which grew module.prop until a
+         strcat overflowed and aborted the monitor. Only the line break is kept so
+         the keys below the description stay on their own line. */
+      if (!append_text(post_section, sizeof(post_section), "\n")) prop_sections_complete = false;
+
       after_description = true;
 
       continue;
     }
 
-    if (after_description) strcat(post_section, line);
-    else strcat(pre_section, line);
+    if (skip_description_value) {
+      skip_description_value = !line_is_complete;
+
+      continue;
+    }
+
+    if (after_description) {
+      if (!append_text(post_section, sizeof(post_section), line)) prop_sections_complete = false;
+    } else {
+      if (!append_text(pre_section, sizeof(pre_section), line)) prop_sections_complete = false;
+    }
   }
 
   fclose(orig_prop);
