@@ -7,6 +7,12 @@ set -e
 fi
 
 MODDIR=${0%/*}
+
+# Mask /system/addon.d so detector apps can't read Magisk's 99-magisk.sh
+if [ -d /system/addon.d ] && ! grep -q " /system/addon.d " /proc/mounts; then
+  mount -t tmpfs -o mode=0755,size=64k tmpfs /system/addon.d 2>/dev/null
+fi
+
 if [ "$ZYGISK_ENABLED" ]; then
   exit 0
 fi
