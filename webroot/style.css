@@ -1,3 +1,10 @@
+@font-face {
+  font-family: "Material Symbols Rounded";
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url("fonts/material-symbols-rounded.woff2") format("woff2");
+}
 :root {
   color-scheme: light;
   --c-primary: #315fae;
@@ -1157,3 +1164,14 @@ kbd { margin-left: auto; padding: 2px 6px; color: var(--c-muted); background: va
 .brand-github:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 4px; border-radius: 3px; }
 .brand-copy .brand-github { font-size: 15px; letter-spacing: -.3px; }
 .mobile-brand .brand-github { font-size: 15px; letter-spacing: -.3px; }
+
+html { scroll-padding-top: 16px; }
+.topbar,
+:root[data-theme="dark"] .topbar { position: static; height: auto; justify-content: flex-end; padding: calc(var(--window-inset-top, 0px) + 6px) clamp(20px, 4vw, 54px) 0; background: transparent; border: 0; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.breadcrumb { display: none; }
+.page-content { padding-top: 6px; }
+@media (max-width: 720px) {
+  .topbar,
+  :root[data-theme="dark"] .topbar { height: auto; justify-content: space-between; padding: calc(var(--window-inset-top, 0px) + 4px) 15px 0; }
+  .page-content { padding-top: 6px; }
+}
