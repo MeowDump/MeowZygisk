@@ -3,6 +3,11 @@ const translations = window.MeowTranslations || {};
 const RTL_LANGS = ['ar'];
 const FEATURE_STATE_PATH = '/data/adb/treat_wheel/state';
 const FEATURE_STATUS_PATH = '/data/adb/treat_wheel/status';
+/* File-presence flags read by the native monitor / daemon. The marker being
+   present means the feature is DISABLED, so an absent marker is the default
+   (feature enabled). */
+const IDLE_DETACH_MARKER = '/data/adb/rezygisk/disable_idle_detach';
+const UNMOUNT_MODULES_MARKER = '/data/adb/rezygisk/disable_module_unmount';
 const FEATURE_SETTING_KEYS = [
   'ignoring',
   'disable_prop_spoofing',
@@ -45,7 +50,7 @@ function applyTheme(mode = currentTheme) {
     button.setAttribute('aria-label', button.title);
     button.dataset.themeMode = currentTheme;
   }
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#111318' : '#f7f7fb');
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#000000' : '#f7f7fb');
   document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
   storageSet('meowzygisk-theme', currentTheme);
 }
@@ -96,6 +101,9 @@ const state = {
   },
   debugEnabled: false,
   debugBuild: false,
+  idleDetachEnabled: true,
+  unmountModulesEnabled: true,
+  rezygiskFlagsBusy: false,
   featureSettings: { ...FEATURE_DEFAULTS },
   featureSettingsLoaded: false,
   featureSettingsBusy: false,
@@ -163,15 +171,28 @@ function classifyAbis(value) {
   return abis.join(' + ') || '—';
 }
 async function loadDeviceInfo() {
-  const [manufacturer, model, android, selinux] = await Promise.all([
+  const [manufacturer, model, android, fingerprint, selinux] = await Promise.all([
     run('/system/bin/getprop ro.product.manufacturer').then(r => r.stdout?.trim() || ''),
     run('/system/bin/getprop ro.product.model').then(r => r.stdout?.trim() || ''),
     run('/system/bin/getprop ro.build.version.release').then(r => r.stdout?.trim() || ''),
+    run('/system/bin/getprop ro.build.fingerprint').then(r => r.stdout?.trim() || ''),
     run('/system/bin/getenforce').then(r => r.stdout?.trim() || ''),
   ]);
   state.device.name = [manufacturer, model].filter(Boolean).join(' ') || '—';
   state.device.android = android ? 'Android ' + android : '—';
+  state.device.fingerprint = fingerprint || '';
+  state.device.fingerprintShort = shortFingerprint(fingerprint);
   state.device.selinux = selinux || '—';
+}
+// Brand/device/name:release/build/incremental:type/tags -> Brand/device:release/build/incremental
+function shortFingerprint(fp) {
+  if (!fp) return '—';
+  const colon = fp.indexOf(':');
+  if (colon < 0) return fp;
+  const head = fp.slice(0, colon).split('/');
+  const tail = fp.slice(colon + 1).split(':')[0];
+  if (head.length < 2 || !tail) return fp;
+  return head[0] + '/' + head[1] + ':' + tail;
 }
 async function loadFeatureSettings() {
   const path = shellQuote(FEATURE_STATE_PATH);
@@ -367,12 +388,55 @@ async function toggleMorpheModule(id) {
   showToast((nextEnabled ? t('morpheEnabled') : t('morpheDisabled')));
 }
 async function loadDebugState() {
-  const [log, debugging] = await Promise.all([
-    run('[ -e /sdcard/log ]'),
-    run('[ -e /data/adb/rezygisk/debugging ]')
-  ]);
-  state.debugEnabled = log.errno === 0;
+  const debugging = await run('[ -e /data/adb/rezygisk/debugging ]');
+  state.debugEnabled = debugging.errno === 0;
   state.debugBuild = debugging.errno === 0;
+}
+async function loadRezygiskFlags() {
+  const [idle, unmount] = await Promise.all([
+    run('[ -e ' + shellQuote(IDLE_DETACH_MARKER) + ' ]'),
+    run('[ -e ' + shellQuote(UNMOUNT_MODULES_MARKER) + ' ]')
+  ]);
+  /* Marker present (errno 0) means the feature is disabled. */
+  state.idleDetachEnabled = idle.errno !== 0;
+  state.unmountModulesEnabled = unmount.errno !== 0;
+}
+async function setRezygiskFlag(markerPath, enableFeature) {
+  /* Enabling the feature removes the disable marker; disabling creates it. */
+  const command = enableFeature
+    ? '/system/bin/rm -f ' + shellQuote(markerPath)
+    : '/system/bin/sh -c ' + shellQuote('/system/bin/mkdir -p /data/adb/rezygisk && : > ' + shellQuote(markerPath));
+  const result = await run(command);
+  return result.errno === 0 ? '' : ((result.stderr || '').trim() || `errno ${result.errno}`);
+}
+async function toggleRezygiskFlag(markerPath, stateKey) {
+  if (state.rezygiskFlagsBusy) return;
+  state.rezygiskFlagsBusy = true;
+  renderRezygiskFlags();
+  const enableFeature = !state[stateKey];
+  const error = await setRezygiskFlag(markerPath, enableFeature);
+  if (!error) state[stateKey] = enableFeature;
+  state.rezygiskFlagsBusy = false;
+  renderRezygiskFlags();
+  if (error) {
+    showToast(t('actionFailed') + ': ' + error, 4500);
+    return;
+  }
+  showToast(t('settingsSaved'));
+}
+function renderRezygiskFlags() {
+  const rows = [
+    { btn: 'idle-detach-toggle-btn', toggle: 'idle-detach-toggle', on: state.idleDetachEnabled },
+    { btn: 'unmount-modules-toggle-btn', toggle: 'unmount-modules-toggle', on: state.unmountModulesEnabled }
+  ];
+  for (const row of rows) {
+    const button = $(row.btn);
+    if (button) {
+      button.disabled = state.rezygiskFlagsBusy;
+      button.setAttribute('aria-pressed', row.on ? 'true' : 'false');
+    }
+    $(row.toggle)?.classList.toggle('on', row.on);
+  }
 }
 async function loadVersion() {
   const prop = await readFile('/data/adb/modules/rezygisk/module.prop');
@@ -408,6 +472,7 @@ function overall(runtime) {
 function setHero(status) {
   const card = $('hero-card');
   const icon = $('hero-icon');
+  card.dataset.state = status.kind;
   card.style.borderColor = status.kind === 'ok' ? 'rgba(66,217,155,.18)' : status.kind === 'warn' ? 'rgba(245,184,75,.18)' : 'rgba(255,109,125,.18)';
   icon.textContent = status.kind === 'ok' ? 'verified' : status.kind === 'warn' ? 'warning' : 'error';
   icon.style.color = status.kind === 'ok' ? 'var(--c-success)' : status.kind === 'warn' ? 'var(--c-warning)' : 'var(--c-error)';
@@ -470,11 +535,9 @@ function render() {
   renderRecovery();
   $('brand-version').textContent = state.version === '—' ? t('standaloneZygisk') : 'v' + state.version;
   $('sidebar-status').textContent = status.label;
-  $('device-name').textContent = state.device.name;
-  $('android-version').textContent = state.device.android;
+  $('device-fingerprint').textContent = state.device.fingerprintShort || '—';
   $('selinux-status').textContent = state.device.selinux;
-  $('debug-toggle').classList.toggle('on', state.debugEnabled);
-  $('debug-toggle-btn').setAttribute('aria-pressed', state.debugEnabled ? 'true' : 'false');
+  renderRezygiskFlags();
   renderFeatureSettings();
 }
 let staticInfoLoaded = false;
@@ -484,10 +547,10 @@ async function refresh(includeStatic = false) {
   refreshInProgress = true;
   try {
     if (!staticInfoLoaded || includeStatic) {
-      await Promise.all([loadRuntime(), loadVersion(), loadDeviceInfo(), loadDebugState(), loadFeatureSettings()]);
+      await Promise.all([loadRuntime(), loadVersion(), loadDeviceInfo(), loadDebugState(), loadRezygiskFlags(), loadFeatureSettings()]);
       staticInfoLoaded = true;
     } else {
-      await Promise.all([loadRuntime(), state.featureSettingsLoaded ? null : loadFeatureSettings()]);
+      await Promise.all([loadRuntime(), loadRezygiskFlags(), state.featureSettingsLoaded ? null : loadFeatureSettings()]);
     }
     render();
   } catch (error) {
@@ -516,12 +579,13 @@ function diagnosticReport() {
     'Version:         ' + state.version,
     'Device:          ' + state.device.name,
     'Android:         ' + state.device.android,
+    'Fingerprint:     ' + (state.device.fingerprint || '—'),
     'SELinux:         ' + state.device.selinux,
     '',
     'Overall status:  ' + status.title,
     'Monitor:         ' + monitorState,
     'Architectures:   ' + architectureState,
-    'ReZygisk daemon:',
+    'MeowZygisk daemon:',
     daemonState,
     'Root implementation: ' + (state.runtime?.root || 'Unknown'),
     'Loaded modules:     ' + (modules.map(m => m.name).join(', ') || 'None'),
@@ -544,26 +608,44 @@ function closeReportBug() {
   overlay.classList.remove('show');
   overlay.setAttribute('aria-hidden', 'true');
 }
+function openFeatureGuide() {
+  const overlay = $('info-overlay');
+  overlay.classList.add('show');
+  overlay.setAttribute('aria-hidden', 'false');
+}
+function closeFeatureGuide() {
+  const overlay = $('info-overlay');
+  overlay.classList.remove('show');
+  overlay.setAttribute('aria-hidden', 'true');
+}
 $('theme-toggle').addEventListener('click', cycleTheme);
 $('copy-report-btn').addEventListener('click', () => copyText(diagnosticReport()));
 $('copy-information-btn').addEventListener('click', () => copyText(diagnosticReport()));
-$('debug-toggle-btn').addEventListener('click', async () => {
-  const command = state.debugEnabled ? '/system/bin/rm -f /sdcard/log' : '/system/bin/touch /sdcard/log';
-  const result = await run(command);
-  if (result.errno !== 0) {
-    showToast(result.stderr?.trim() || t('actionFailed'));
-    state.runtimeError = t('actionFailed');
-    renderRecovery();
-    return;
+$('idle-detach-toggle-btn').addEventListener('click', () => toggleRezygiskFlag(IDLE_DETACH_MARKER, 'idleDetachEnabled'));
+const unmountWarning = $('unmount-warning');
+const closeUnmountWarning = () => { unmountWarning.hidden = true; };
+$('unmount-modules-toggle-btn').addEventListener('click', () => {
+  if (state.rezygiskFlagsBusy) return;
+  /* Turning the feature OFF stops unmounting and can expose root/modules, so
+     confirm first. Turning it back ON is applied immediately. */
+  if (state.unmountModulesEnabled) {
+    unmountWarning.hidden = false;
+  } else {
+    toggleRezygiskFlag(UNMOUNT_MODULES_MARKER, 'unmountModulesEnabled');
   }
-  await loadDebugState();
-  render();
-  showToast(state.debugEnabled ? t('debugEnabled') : t('debugDisabled'));
+});
+$('unmount-cancel').addEventListener('click', closeUnmountWarning);
+$('unmount-confirm').addEventListener('click', async () => {
+  closeUnmountWarning();
+  await toggleRezygiskFlag(UNMOUNT_MODULES_MARKER, 'unmountModulesEnabled');
 });
 $('report-bug-btn').addEventListener('click', reportBug);
 $('recovery-report').addEventListener('click', reportBug);
 $('report-close').addEventListener('click', closeReportBug);
 $('report-overlay').querySelector('.report-backdrop').addEventListener('click', closeReportBug);
+$('info-btn').addEventListener('click', openFeatureGuide);
+$('info-close').addEventListener('click', closeFeatureGuide);
+$('info-backdrop').addEventListener('click', closeFeatureGuide);
 const pauseWarning = $('pause-warning');
 const closePauseWarning = () => {
   pauseWarning.hidden = true;
@@ -608,9 +690,64 @@ langPicker.querySelector('.lang-picker-backdrop').addEventListener('click', () =
 langPicker.querySelector('.lang-picker-close').addEventListener('click', () => { langPicker.classList.remove('show'); langPicker.setAttribute('aria-hidden', 'true'); });
 document.querySelectorAll('.lang-option').forEach(btn => btn.addEventListener('click', () => { setLanguage(btn.dataset.lang); langPicker.classList.remove('show'); langPicker.setAttribute('aria-hidden', 'true'); }));
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closeReportBug();
+  if (e.key === 'Escape') { closeReportBug(); closeFeatureGuide(); }
   if (e.key.toLowerCase() === 'r' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) refresh();
 });
+const TAB_ORDER = ['home', 'hiding', 'modules'];
+let currentTabIndex = 0;
+function setActiveTab(tab) {
+  const idx = TAB_ORDER.indexOf(tab);
+  if (idx < 0 || idx === currentTabIndex) {
+    if (idx < 0) return;
+  }
+  const dir = idx > currentTabIndex ? 1 : idx < currentTabIndex ? -1 : 0;
+  currentTabIndex = idx;
+  document.querySelectorAll('.tab-panel').forEach(p => {
+    const on = p.dataset.tab === tab;
+    p.classList.remove('from-left', 'from-right');
+    p.classList.toggle('active', on);
+    if (on && dir !== 0) {
+      void p.offsetWidth; // restart the animation
+      p.classList.add(dir > 0 ? 'from-right' : 'from-left');
+    }
+  });
+  document.querySelectorAll('.tab-link, .tab-bar-item').forEach(b => {
+    const on = b.dataset.tab === tab;
+    b.classList.toggle('active', on);
+    if (b.getAttribute('role') === 'tab') b.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  try { window.scrollTo({ top: 0, behavior: 'auto' }); } catch (_) { window.scrollTo(0, 0); }
+}
+document.querySelectorAll('.tab-link, .tab-bar-item').forEach(b => {
+  b.addEventListener('click', e => { e.preventDefault(); setActiveTab(b.dataset.tab); });
+});
+
+// Swipe left/right to move between tabs.
+(function enableTabSwipe() {
+  const zone = document.querySelector('.main') || document.body;
+  let x0 = null, y0 = null, t0 = 0, tracking = false;
+  const noSwipe = sel => el => el && el.closest && el.closest(sel);
+  zone.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) { tracking = false; return; }
+    const tgt = e.target;
+    // Ignore gestures starting on controls that scroll/consume horizontal drag.
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tgt.tagName) || noSwipe('.toggle, .module-search, input')(tgt)) { tracking = false; return; }
+    const t = e.touches[0];
+    x0 = t.clientX; y0 = t.clientY; t0 = Date.now(); tracking = true;
+  }, { passive: true });
+  zone.addEventListener('touchend', e => {
+    if (!tracking || x0 === null) return;
+    tracking = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - x0, dy = t.clientY - y0, dt = Date.now() - t0;
+    x0 = y0 = null;
+    if (dt > 700) return;
+    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+    const next = currentTabIndex + (dx < 0 ? 1 : -1);
+    if (next >= 0 && next < TAB_ORDER.length) setActiveTab(TAB_ORDER[next]);
+  }, { passive: true });
+})();
+
 applyTheme(currentTheme);
 applyTranslations();
 try { if (typeof fullScreen === 'function') fullScreen(true); } catch (_) {}

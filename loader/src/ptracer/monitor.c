@@ -9,6 +9,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/timerfd.h>
+#include <sys/syscall.h>
 
 #include "daemon.h"
 #include "socket_utils.h"
@@ -17,10 +19,35 @@
 #include "monitor.h"
 
 #define SOCKET_NAME "init_monitor"
+#define MONITOR_MESSAGE_MAX 65536
+#define MAX_DAEMON_RESTARTS 3
+#define STATE_JSON_PATH "/data/adb/rezygisk/state.json"
+
+/* Idle-detach lifecycle (see enter_idle_state / zygote_death_callback).
+   QUIESCENCE_SECONDS is how long the system must be free of new zygote
+   injections before the monitor releases its ptrace attachment on init. The
+   marker file is a no-reflash kill switch that keeps init attached forever. */
+#define QUIESCENCE_SECONDS 8
+#define IDLE_DETACH_DISABLE_MARKER "/data/adb/rezygisk/disable_idle_detach"
+
+/* pidfd_open(2) was added in Linux 5.3; the syscall number is stable but may be
+   missing from older headers. */
+#ifndef __NR_pidfd_open
+  #define __NR_pidfd_open 434
+#endif
 
 #define STOPPED_WITH(sig, event) (WIFSTOPPED(sigchld_status) && (sigchld_status >> 8 == ((sig) | ((event) << 8))))
 
 static bool update_status(const char *message);
+
+/* Idle-detach helpers, defined further below. */
+static int sys_pidfd_open(pid_t pid);
+static void arm_quiescence_timer(void);
+static void close_zygote_pidfds(void);
+static bool enter_idle_state(void);
+static bool setup_idle_detach(void);
+void quiescence_timer_callback();
+void zygote_death_callback();
 
 const char *monitor_stop_reason = NULL;
 
@@ -37,18 +64,40 @@ enum ptracer_tracing_state {
   TRACING,
   STOPPING,
   STOPPED,
-  EXITING
+  EXITING,
+  /* Injected and quiescent: detached from init, watching zygote pidfds for a
+     restart. Logically healthy/active, reported to the UI the same as TRACING. */
+  IDLE
 };
 
 enum ptracer_tracing_state tracing_state = TRACING;
+
+/* Set while an INTERRUPT has been sent to init to move it into a ptrace-stop so
+   the monitor can detach into IDLE. Distinguishes that detach from a STOPPING
+   detach in the SIGCHLD EVENT_STOP handler. */
+static bool detach_to_idle = false;
+
+/* Whether the idle-detach lifecycle is usable this session (kernel support and
+   no kill-switch marker). When false the monitor keeps init attached forever,
+   exactly as it did before idle-detach existed. */
+static bool idle_detach_enabled = false;
+
+/* timerfd that fires once the system has been quiescent for QUIESCENCE_SECONDS. */
+static int quiescence_timer_fd = -1;
 
 struct rezygiskd_status {
   bool supported;
   bool zygote_injected;
   bool daemon_running;
+  bool daemon_reported_error;
+  int daemon_restarts;
   pid_t daemon_pid;
   char *daemon_info;
   char *daemon_error_info;
+  /* The zygote process this ABI last injected, and a pidfd watching it while
+     the monitor is IDLE (both -1 when unknown / not watching). */
+  pid_t zygote_pid;
+  int zygote_pidfd;
 };
 
 struct rezygiskd_status status64 = {
@@ -57,7 +106,9 @@ struct rezygiskd_status status64 = {
   .daemon_running = false,
   .daemon_pid = -1,
   .daemon_info = NULL,
-  .daemon_error_info = NULL
+  .daemon_error_info = NULL,
+  .zygote_pid = -1,
+  .zygote_pidfd = -1
 };
 struct rezygiskd_status status32 = {
   .supported = false,
@@ -65,7 +116,9 @@ struct rezygiskd_status status32 = {
   .daemon_running = false,
   .daemon_pid = -1,
   .daemon_info = NULL,
-  .daemon_error_info = NULL
+  .daemon_error_info = NULL,
+  .zygote_pid = -1,
+  .zygote_pidfd = -1
 };
 
 int monitor_epoll_fd;
@@ -73,7 +126,7 @@ bool monitor_events_running = true;
 typedef void (*monitor_event_callback_t)();
 
 bool monitor_events_init() {
-  monitor_epoll_fd = epoll_create(1);
+  monitor_epoll_fd = epoll_create1(EPOLL_CLOEXEC);
   if (monitor_epoll_fd == -1) {
     PLOGE("epoll_create");
 
@@ -102,10 +155,215 @@ void monitor_events_stop() {
   monitor_events_running = false;
 }
 
+static int sys_pidfd_open(pid_t pid) {
+  return (int)syscall(__NR_pidfd_open, pid, (unsigned int)0);
+}
+
+/* (Re)start the quiescence countdown. Called whenever a zygote is (re)injected,
+   so the monitor only considers detaching after activity settles down. */
+static void arm_quiescence_timer(void) {
+  if (!idle_detach_enabled || quiescence_timer_fd < 0) return;
+
+  struct itimerspec its = {
+    .it_interval = { .tv_sec = 0, .tv_nsec = 0 },
+    .it_value = { .tv_sec = QUIESCENCE_SECONDS, .tv_nsec = 0 }
+  };
+
+  if (timerfd_settime(quiescence_timer_fd, 0, &its, NULL) == -1)
+    PLOGE("arm quiescence timer");
+}
+
+/* Unregister and close every zygote pidfd. Idempotent: safe to call when none
+   are open, and safe to call twice (e.g. when two zygotes die in one epoll
+   batch). EPOLL_CTL_DEL failing is harmless here. */
+static void close_zygote_pidfds(void) {
+  struct rezygiskd_status *statuses[2] = { &status64, &status32 };
+
+  for (int i = 0; i < 2; i++) {
+    if (statuses[i]->zygote_pidfd < 0) continue;
+
+    epoll_ctl(monitor_epoll_fd, EPOLL_CTL_DEL, statuses[i]->zygote_pidfd, NULL);
+    close(statuses[i]->zygote_pidfd);
+    statuses[i]->zygote_pidfd = -1;
+  }
+}
+
+/* Transition TRACING -> IDLE. init has already been moved into a ptrace-stop by
+   the caller (an INTERRUPT whose EVENT_STOP brought us here), so it is safe to
+   detach. Opens a pidfd per injected zygote *before* detaching so that a death
+   racing the detach is still delivered to the epoll loop. Any failure aborts the
+   whole transition and returns false, leaving the caller to resume TRACING. */
+static bool enter_idle_state(void) {
+  if (!idle_detach_enabled) return false;
+
+  /* Re-validate under the init stop: a fork may have slipped in between arming
+     the timer and this point, clearing zygote_injected. */
+  if (!status64.supported && !status32.supported) return false;
+  if (status64.supported && (!status64.zygote_injected || status64.zygote_pid <= 0)) return false;
+  if (status32.supported && (!status32.zygote_injected || status32.zygote_pid <= 0)) return false;
+
+  struct rezygiskd_status *statuses[2] = { &status64, &status32 };
+  int watched = 0;
+
+  for (int i = 0; i < 2; i++) {
+    if (!statuses[i]->supported) continue;
+
+    int pfd = sys_pidfd_open(statuses[i]->zygote_pid);
+    if (pfd < 0) {
+      PLOGE("pidfd_open zygote %d", statuses[i]->zygote_pid);
+
+      close_zygote_pidfds();
+
+      return false;
+    }
+
+    statuses[i]->zygote_pidfd = pfd;
+
+    /* A pidfd signals termination with EPOLLIN (never EPOLLHUP), so it is safe
+       with the loop's EPOLLERR|EPOLLHUP teardown. */
+    if (!monitor_events_register_event(zygote_death_callback, pfd, EPOLLIN)) {
+      LOGE("failed to register zygote pidfd for %d", statuses[i]->zygote_pid);
+
+      close_zygote_pidfds();
+
+      return false;
+    }
+
+    watched++;
+  }
+
+  if (watched == 0) return false;
+
+  if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) {
+    PLOGE("failed to detach init for idle");
+
+    close_zygote_pidfds();
+
+    return false;
+  }
+
+  tracing_state = IDLE;
+
+  LOGI("Detached from init (idle); watching %d zygote(s) via pidfd for restart", watched);
+
+  update_status(NULL);
+
+  return true;
+}
+
+/* A watched zygote terminated while the monitor was IDLE. Re-attach to init so
+   its TRACEFORK catches the replacement fork, then return to TRACING.
+
+   This re-seize races init's own restart path: the pidfd becomes readable the
+   instant the zygote becomes a zombie, which is also when init is first notified,
+   and our response is a single PTRACE_SEIZE/INTERRUPT pair versus init's
+   userspace reap-and-restart sequence. The window is therefore tiny but not
+   provably empty; this cannot be verified from source and needs on-device
+   testing. If the race were ever lost, the replacement zygote would run
+   un-injected until the next restart or reboot -- degraded, never fatal. */
+void zygote_death_callback() {
+  /* Idempotent: simultaneous deaths dispatch this callback twice within one
+     epoll batch, and the second call must do nothing. */
+  if (tracing_state != IDLE) return;
+
+  LOGI("Zygote died while idle; re-attaching to init to catch the restart");
+
+  close_zygote_pidfds();
+
+  if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == -1) {
+    PLOGE("failed to re-seize init after zygote death");
+
+    /* Monitoring cannot be re-established; report the honest state rather than
+       pretend to be tracing. Recovery happens on the next boot. */
+    tracing_state = STOPPED;
+    monitor_stop_reason = "failed to re-attach to init";
+
+    update_status(NULL);
+
+    return;
+  }
+
+  /* Interrupt so the TRACEFORK option is active before init can fork again. */
+  ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+
+  tracing_state = TRACING;
+
+  /* Expect fresh injection of whatever restarts. */
+  if (status64.supported) status64.zygote_injected = false;
+  if (status32.supported) status32.zygote_injected = false;
+
+  monitor_stop_reason = NULL;
+
+  update_status(NULL);
+}
+
+/* The system has been quiescent for QUIESCENCE_SECONDS. If everything that
+   should be injected is injected, begin the detach into IDLE by interrupting
+   init; the actual detach completes in the SIGCHLD EVENT_STOP handler. */
+void quiescence_timer_callback() {
+  /* Drain the timerfd so it stops being readable. */
+  uint64_t expirations;
+  while (read(quiescence_timer_fd, &expirations, sizeof(expirations)) > 0) { }
+
+  if (!idle_detach_enabled) return;
+  if (tracing_state != TRACING) return;
+  /* A detach is already in flight. */
+  if (detach_to_idle) return;
+
+  if (!status64.supported && !status32.supported) return;
+  if (status64.supported && (!status64.zygote_injected || status64.zygote_pid <= 0)) return;
+  if (status32.supported && (!status32.zygote_injected || status32.zygote_pid <= 0)) return;
+
+  LOGI("System quiescent; requesting detach from init");
+
+  detach_to_idle = true;
+
+  ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+}
+
+/* Decide whether idle-detach can run this session and, if so, create and
+   register the quiescence timer. Returns false (keeping init attached for the
+   whole session) on any missing kernel feature or the kill-switch marker. */
+static bool setup_idle_detach(void) {
+  if (access(IDLE_DETACH_DISABLE_MARKER, F_OK) == 0) {
+    LOGI("Idle-detach disabled by marker %s", IDLE_DETACH_DISABLE_MARKER);
+
+    return false;
+  }
+
+  /* Probe pidfd_open support with our own pid. */
+  int probe = sys_pidfd_open(getpid());
+  if (probe < 0) {
+    LOGW("pidfd_open unsupported (%s); idle-detach unavailable", strerror(errno));
+
+    return false;
+  }
+  close(probe);
+
+  quiescence_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+  if (quiescence_timer_fd < 0) {
+    PLOGE("timerfd_create; idle-detach unavailable");
+
+    return false;
+  }
+
+  if (!monitor_events_register_event(quiescence_timer_callback, quiescence_timer_fd, EPOLLIN)) {
+    LOGE("failed to register quiescence timer; idle-detach unavailable");
+
+    close(quiescence_timer_fd);
+    quiescence_timer_fd = -1;
+
+    return false;
+  }
+
+  return true;
+}
+
 void monitor_events_loop() {
-  struct epoll_event events[2];
+  /* Control socket + signalfd + quiescence timerfd + up to two zygote pidfds. */
+  struct epoll_event events[8];
   while (monitor_events_running) {
-    int nfds = epoll_wait(monitor_epoll_fd, events, 2, -1);
+    int nfds = epoll_wait(monitor_epoll_fd, events, 8, -1);
     if (nfds == -1 && errno != EINTR) {
       PLOGE("epoll_wait");
 
@@ -166,26 +424,168 @@ bool rezygiskd_listener_init() {
   return true;
 }
 
+struct message_reader {
+  const uint8_t *data;
+  size_t len;
+  size_t pos;
+};
+
+static bool message_read(struct message_reader *reader, void *out, size_t len) {
+  if (len > reader->len - reader->pos) return false;
+
+  memcpy(out, reader->data + reader->pos, len);
+  reader->pos += len;
+
+  return true;
+}
+
+static char *message_read_string(struct message_reader *reader) {
+  uint32_t len = 0;
+  if (!message_read(reader, &len, sizeof(len))) return NULL;
+  if (len > reader->len - reader->pos) return NULL;
+
+  char *str = malloc((size_t)len + 1);
+  if (str == NULL) {
+    PLOGE("malloc message string");
+
+    return NULL;
+  }
+
+  memcpy(str, reader->data + reader->pos, len);
+  str[len] = '\0';
+  reader->pos += len;
+
+  return str;
+}
+
+static void free_environment_information(struct environment_information *info) {
+  free(info->root_impl);
+  info->root_impl = NULL;
+
+  if (info->modules) {
+    for (uint32_t i = 0; i < info->modules_len; i++) {
+      free(info->modules[i]);
+    }
+
+    free(info->modules);
+    info->modules = NULL;
+  }
+
+  info->modules_len = 0;
+}
+
+static void handle_daemon_info(struct message_reader *reader, bool is_64bit) {
+  struct environment_information info = { 0 };
+
+  info.root_impl = message_read_string(reader);
+  if (info.root_impl == NULL) {
+    LOGE("Malformed ReZygiskd%s info: root implementation", is_64bit ? "64" : "32");
+
+    return;
+  }
+
+  uint32_t modules_len = 0;
+  if (!message_read(reader, &modules_len, sizeof(modules_len)) || modules_len > REZYGISK_MAX_MODULES) {
+    LOGE("Malformed ReZygiskd%s info: modules length", is_64bit ? "64" : "32");
+
+    free_environment_information(&info);
+
+    return;
+  }
+
+  if (modules_len > 0) {
+    info.modules = calloc(modules_len, sizeof(char *));
+    if (info.modules == NULL) {
+      PLOGE("calloc ReZygiskd%s modules", is_64bit ? "64" : "32");
+
+      free_environment_information(&info);
+
+      return;
+    }
+  }
+
+  for (uint32_t i = 0; i < modules_len; i++) {
+    info.modules[i] = message_read_string(reader);
+    if (info.modules[i] == NULL) {
+      LOGE("Malformed ReZygiskd%s info: module %u", is_64bit ? "64" : "32", i);
+
+      info.modules_len = i;
+      free_environment_information(&info);
+
+      return;
+    }
+
+    LOGD("ReZygiskd%s module %u: %s", is_64bit ? "64" : "32", i, info.modules[i]);
+  }
+
+  info.modules_len = modules_len;
+
+  struct environment_information *target = is_64bit ? &environment_information64 : &environment_information32;
+  free_environment_information(target);
+  *target = info;
+
+  LOGD("ReZygiskd%s root impl: %s", is_64bit ? "64" : "32", target->root_impl);
+}
+
+static void handle_daemon_error_info(struct message_reader *reader, bool is_64bit) {
+  char *error_info = message_read_string(reader);
+  if (error_info == NULL) {
+    LOGE("Malformed ReZygiskd%s error info", is_64bit ? "64" : "32");
+
+    return;
+  }
+
+  struct rezygiskd_status *status = is_64bit ? &status64 : &status32;
+  free(status->daemon_error_info);
+  status->daemon_error_info = error_info;
+  status->daemon_reported_error = true;
+
+  LOGD("ReZygiskd%s error info: %s", is_64bit ? "64" : "32", error_info);
+}
+
 void rezygiskd_listener_callback() {
+  static uint8_t buf[MONITOR_MESSAGE_MAX];
+
   while (1) {
-    uint8_t cmd;
-    ssize_t nread = TEMP_FAILURE_RETRY(read(monitor_sock_fd, &cmd, sizeof(cmd)));
+    ssize_t nread = recv(monitor_sock_fd, buf, sizeof(buf), MSG_TRUNC);
     if (nread == -1) {
-      if (errno == EINTR || errno == EWOULDBLOCK) break;
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) break;
 
       PLOGE("read socket");
+
+      break;
+    }
+
+    if (nread == 0) continue;
+
+    if ((size_t)nread > sizeof(buf)) {
+      LOGE("Discarding oversized monitor message (%zd bytes)", nread);
 
       continue;
     }
 
+    struct message_reader reader = {
+      .data = buf,
+      .len = (size_t)nread,
+      .pos = 1
+    };
+
+    uint8_t cmd = buf[0];
     switch (cmd) {
       case START: {
         if (tracing_state == STOPPING) {
           LOGI("Continue tracing init");
 
           tracing_state = TRACING;
-        } else if (tracing_state == STOPPED) {
+        } else if (tracing_state == STOPPED || tracing_state == IDLE) {
           LOGI("Start tracing init");
+
+          /* If we were IDLE, stop watching zygotes and re-attach from scratch.
+             In both STOPPED and IDLE init is currently detached, so SEIZE is
+             the correct way back in. */
+          detach_to_idle = false;
+          close_zygote_pidfds();
 
           if (ptrace(PTRACE_SEIZE, 1, 0, PTRACE_O_TRACEFORK) == -1) {
             PLOGE("failed to seize init");
@@ -203,6 +603,7 @@ void rezygiskd_listener_callback() {
           tracing_state = TRACING;
         }
 
+        monitor_stop_reason = NULL;
         update_status(NULL);
 
         break;
@@ -214,7 +615,20 @@ void rezygiskd_listener_callback() {
           tracing_state = STOPPING;
           monitor_stop_reason = "user requested";
 
+          detach_to_idle = false;
+
           ptrace(PTRACE_INTERRUPT, 1, 0, 0);
+          update_status(NULL);
+        } else if (tracing_state == IDLE) {
+          LOGI("Stop tracing requested (was idle)");
+
+          /* Already detached from init; just drop the zygote watchers. */
+          detach_to_idle = false;
+          close_zygote_pidfds();
+
+          tracing_state = STOPPED;
+          monitor_stop_reason = "user requested";
+
           update_status(NULL);
         }
 
@@ -240,119 +654,16 @@ void rezygiskd_listener_callback() {
 
         update_status(NULL);
 
+        /* A fresh injection restarts the quiescence countdown toward idle. */
+        arm_quiescence_timer();
+
         break;
       }
       case DAEMON64_SET_INFO:
       case DAEMON32_SET_INFO: {
         LOGD("Received ReZygiskd%s info", cmd == DAEMON64_SET_INFO ? "64" : "32");
 
-        uint32_t root_impl_len;
-        if (read_uint32_t(monitor_sock_fd, &root_impl_len) != sizeof(root_impl_len)) {
-          LOGE("read ReZygiskd%s root impl len", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-          break;
-        }
-
-        struct environment_information *environment_information = cmd == DAEMON64_SET_INFO ? &environment_information64 : &environment_information32;
-        if (environment_information->root_impl) {
-          LOGD("freeing old ReZygiskd%s root impl", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-          free((void *)environment_information->root_impl);
-          environment_information->root_impl = NULL;
-        }
-
-        environment_information->root_impl = malloc(root_impl_len + 1);
-        if (environment_information->root_impl == NULL) {
-          PLOGE("malloc ReZygiskd%s root impl", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-          break;
-        }
-
-        if (read_loop(monitor_sock_fd, (void *)environment_information->root_impl, root_impl_len) != (ssize_t)root_impl_len) {
-          LOGE("read ReZygiskd%s root impl", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-          free((void *)environment_information->root_impl);
-          environment_information->root_impl = NULL;
-
-          break;
-        }
-
-        environment_information->root_impl[root_impl_len] = '\0';
-        LOGD("ReZygiskd%s root impl: %s", cmd == DAEMON64_SET_INFO ? "64" : "32", environment_information->root_impl);
-
-        uint32_t old_modules_len = environment_information->modules_len;
-        uint32_t new_modules_len = 0;
-        if (read_uint32_t(monitor_sock_fd, &new_modules_len) != sizeof(new_modules_len)) {
-          LOGE("read ReZygiskd%s modules len", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-          free((void *)environment_information->root_impl);
-          environment_information->root_impl = NULL;
-
-          break;
-        }
-
-        if (environment_information->modules) {
-          LOGD("freeing old ReZygiskd%s modules", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-          for (size_t i = 0; i < old_modules_len; i++) {
-            free((void *)environment_information->modules[i]);
-          }
-
-          free((void *)environment_information->modules);
-          environment_information->modules = NULL;
-        }
-
-        environment_information->modules_len = new_modules_len;
-        environment_information->modules = malloc(environment_information->modules_len * sizeof(char *));
-        if (environment_information->modules == NULL) {
-          PLOGE("malloc ReZygiskd%s modules", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-          free((void *)environment_information->root_impl);
-          environment_information->root_impl = NULL;
-
-          break;
-        }
-
-        for (size_t i = 0; i < environment_information->modules_len; i++) {
-          uint32_t module_name_len;
-          if (read_uint32_t(monitor_sock_fd, &module_name_len) != sizeof(module_name_len)) {
-            LOGE("read ReZygiskd%s module name len", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-            goto set_info_modules_cleanup;
-          }
-
-          environment_information->modules[i] = malloc(module_name_len + 1);
-          if (environment_information->modules[i] == NULL) {
-            PLOGE("malloc ReZygiskd%s module name", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-            goto set_info_modules_cleanup;
-          }
-
-          if (read_loop(monitor_sock_fd, (void *)environment_information->modules[i], module_name_len) != (ssize_t)module_name_len) {
-            LOGE("read ReZygiskd%s module name", cmd == DAEMON64_SET_INFO ? "64" : "32");
-
-            goto set_info_modules_cleanup;
-          }
-
-          environment_information->modules[i][module_name_len] = '\0';
-          LOGD("ReZygiskd%s module %zu: %s", cmd == DAEMON64_SET_INFO ? "64" : "32", i, environment_information->modules[i]);
-
-          continue;
-
-          set_info_modules_cleanup:
-            free((void *)environment_information->root_impl);
-            environment_information->root_impl = NULL;
-
-            for (size_t j = 0; j < i; j++) {
-              free((void *)environment_information->modules[j]);
-            }
-
-            free((void *)environment_information->modules);
-            environment_information->modules = NULL;
-
-            break;
-        }
-
+        handle_daemon_info(&reader, cmd == DAEMON64_SET_INFO);
         update_status(NULL);
 
         break;
@@ -361,45 +672,19 @@ void rezygiskd_listener_callback() {
       case DAEMON32_SET_ERROR_INFO: {
         LOGD("Received ReZygiskd%s error info", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32");
 
-        uint32_t error_info_len;
-        if (read_uint32_t(monitor_sock_fd, &error_info_len) != sizeof(error_info_len)) {
-          LOGE("read ReZygiskd%s error info len", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32");
-
-          break;
-        }
-
-        struct rezygiskd_status *status = cmd == DAEMON64_SET_ERROR_INFO ? &status64 : &status32;
-        if (status->daemon_error_info) {
-          LOGD("freeing old ReZygiskd%s error info", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32");
-
-          free(status->daemon_error_info);
-          status->daemon_error_info = NULL;
-        }
-
-        status->daemon_error_info = malloc(error_info_len + 1);
-        if (status->daemon_error_info == NULL) {
-          PLOGE("malloc ReZygiskd%s error info", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32");
-
-          break;
-        }
-
-        if (read_loop(monitor_sock_fd, status->daemon_error_info, error_info_len) != (ssize_t)error_info_len) {
-          LOGE("read ReZygiskd%s error info", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32");
-
-          free(status->daemon_error_info);
-          status->daemon_error_info = NULL;
-
-          break;
-        }
-
-        status->daemon_error_info[error_info_len] = '\0';
-        LOGD("ReZygiskd%s error info: %s", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32", status->daemon_error_info);
-
+        handle_daemon_error_info(&reader, cmd == DAEMON64_SET_ERROR_INFO);
         update_status(NULL);
 
         break;
       }
+      default: {
+        LOGW("Unknown monitor command %u", cmd);
+
+        break;
+      }
     }
+
+    if (!monitor_events_running) break;
   }
 }
 
@@ -433,12 +718,28 @@ void rezygiskd_listener_stop() {
 CREATE_ZYGOTE_START_COUNTER(64)
 CREATE_ZYGOTE_START_COUNTER(32)
 
+/* INFO: The monitor blocks SIGCHLD for its signalfd. The mask is inherited through
+           fork and exec, so it is reset for every program the monitor starts. */
+static void reset_signal_mask(void) {
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigprocmask(SIG_SETMASK, &mask, NULL);
+}
+
 static bool ensure_daemon_created(bool is_64bit) {
   struct rezygiskd_status *status = is_64bit ? &status64 : &status32;
   if (status->daemon_pid != -1) {
-    LOGI("ReZygiskd%s already running", is_64bit ? "64" : "32");
+    if (status->daemon_running) {
+      LOGI("ReZygiskd%s already running", is_64bit ? "64" : "32");
 
-    return status->daemon_running;
+      return true;
+    }
+
+    /* INFO: A daemon that reported an unsupported environment would fail again. */
+    if (status->daemon_reported_error || status->daemon_restarts >= MAX_DAEMON_RESTARTS) return false;
+
+    status->daemon_restarts++;
+    LOGW("Restarting ReZygiskd%s (attempt %d/%d)", is_64bit ? "64" : "32", status->daemon_restarts, MAX_DAEMON_RESTARTS);
   }
 
   pid_t pid = fork();
@@ -449,15 +750,18 @@ static bool ensure_daemon_created(bool is_64bit) {
   }
 
   if (pid == 0) {
-    char daemon_name[PATH_MAX] = "./bin/zygiskd";
-    strcat(daemon_name, is_64bit ? "64" : "32");
+    reset_signal_mask();
 
+    const char *daemon_name = is_64bit ? "./bin/zygiskd64" : "./bin/zygiskd32";
     execl(daemon_name, daemon_name, NULL);
 
     PLOGE("exec ReZygiskd%s failed", is_64bit ? "64" : "32");
 
-    exit(1);
+    _exit(1);
   }
+
+  free(status->daemon_error_info);
+  status->daemon_error_info = NULL;
 
   status->supported = true;
   status->daemon_pid = pid;
@@ -476,12 +780,11 @@ static bool ensure_daemon_created(bool is_64bit) {
                                                                   \
     if (!status##abi.daemon_error_info) {                         \
       status##abi.daemon_error_info = strdup(status_str);         \
-      if (!status##abi.daemon_error_info) {                       \
+      if (!status##abi.daemon_error_info)                         \
         LOGE("malloc daemon" #abi " error info failed");          \
-                                                                  \
-        return;                                                   \
-      }                                                           \
     }                                                             \
+                                                                  \
+    update_status(NULL);                                          \
                                                                   \
     continue;                                                     \
   }
@@ -514,6 +817,9 @@ static bool ensure_daemon_created(bool is_64bit) {
                                                                       \
       break;                                                          \
     }                                                                 \
+                                                                      \
+    status ## abi.zygote_injected = false;                            \
+    update_status(NULL);                                              \
   }
 
 #define PRE_INJECT_TANGO                                           \
@@ -540,6 +846,9 @@ static bool ensure_daemon_created(bool is_64bit) {
                                                                    \
       break;                                                       \
     }                                                              \
+                                                                   \
+    status32.zygote_injected = false;                              \
+    update_status(NULL);                                           \
   }
 
 int sigchld_signal_fd;
@@ -618,8 +927,10 @@ void sigchld_listener_callback() {
     int pid;
     while ((pid = waitpid(-1, &sigchld_status, __WALL | WNOHANG)) != 0) {
       if (pid == -1) {
-        if (tracing_state == STOPPED && errno == ECHILD) break;
-        PLOGE("waitpid");
+        if (errno == EINTR) continue;
+        if (errno != ECHILD) PLOGE("waitpid");
+
+        break;
       }
 
       if (pid == 1) {
@@ -629,6 +940,18 @@ void sigchld_listener_callback() {
           ptrace(PTRACE_GETEVENTMSG, pid, 0, &child_pid);
 
           LOGV("Forked %ld", child_pid);
+        } else if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP) && detach_to_idle) {
+          detach_to_idle = false;
+
+          /* init is stopped; try to detach into IDLE. On any failure fall back
+             to active tracing by simply continuing init (TRACEFORK stays set). */
+          if (enter_idle_state()) continue;
+
+          LOGW("Idle transition aborted; staying attached to init");
+
+          ptrace(PTRACE_CONT, 1, 0, 0);
+
+          continue;
         } else if (STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP) && tracing_state == STOPPING) {
           if (ptrace(PTRACE_DETACH, 1, 0, 0) == -1) PLOGE("failed to detach init");
 
@@ -744,6 +1067,12 @@ void sigchld_listener_callback() {
             PRE_INJECT_TANGO
 
             if (tracer != NULL) {
+              /* Record which zygote this pid is, so IDLE can watch it by pidfd.
+                 app_process64 is the 64-bit zygote; app_process32 and the tango
+                 translator are the 32-bit side. */
+              if (strcmp(program, APP_PROCESS_64) == 0) status64.zygote_pid = pid;
+              else status32.zygote_pid = pid;
+
               LOGD("Stopping %d (program: %s, tracer: %s, tango: %s)", pid, program, tracer, is_tango ? "yes" : "no");
 
               if (kill(pid, SIGSTOP) == -1) {
@@ -775,6 +1104,8 @@ void sigchld_listener_callback() {
                 int p = fork_dont_care();
 
                 if (p == 0) {
+                  reset_signal_mask();
+
                   char pid_str[32];
                   snprintf(pid_str, sizeof(pid_str), "%d", pid);
 
@@ -874,7 +1205,7 @@ static bool append_text(char *dst, size_t size, const char *src) {
   if (status ## suffix.supported) {                                                  \
     APPEND_STATUS("  |  Zygisk " # suffix "-bit: ");                                 \
                                                                                      \
-    if (tracing_state != TRACING) APPEND_STATUS("❌");                               \
+    if (tracing_state != TRACING && tracing_state != IDLE) APPEND_STATUS("❌");      \
     else if (status ## suffix.zygote_injected)                                       \
       APPEND_STATUS("✅");                                                           \
     else APPEND_STATUS("⚠️");                                                        \
@@ -910,7 +1241,9 @@ static bool update_status(const char *message) {
 
   char status_text[256] = "Status: ";
   switch (tracing_state) {
-    case TRACING: {
+    case TRACING: [[fallthrough]];
+    /* IDLE is a healthy, fully-injected state; it just isn't holding init. */
+    case IDLE: {
       strcat(status_text, "✅");
 
       break;
@@ -935,7 +1268,7 @@ static bool update_status(const char *message) {
   fclose(prop);
 
   if (environment_information64.root_impl || environment_information32.root_impl) {
-    FILE *json = fopen("/data/adb/rezygisk/state.json", "w");
+    FILE *json = fopen(STATE_JSON_PATH ".tmp", "we");
     if (json == NULL) {
       PLOGE("failed to open state.json");
 
@@ -946,7 +1279,9 @@ static bool update_status(const char *message) {
     fprintf(json, "  \"root\": \"%s\",\n", environment_information64.root_impl ? environment_information64.root_impl : environment_information32.root_impl);
 
     fprintf(json, "  \"monitor\": {\n");
-    fprintf(json, "    \"state\": \"%d\"", tracing_state);
+    /* The UI only knows the original states; IDLE is reported as TRACING since
+       it is functionally active (injected, watching for restarts). */
+    fprintf(json, "    \"state\": \"%d\"", tracing_state == IDLE ? TRACING : tracing_state);
     if (monitor_stop_reason) fprintf(json, ",\n    \"reason\": \"%s\",\n", monitor_stop_reason);
     else fprintf(json, "\n");
 
@@ -1005,9 +1340,17 @@ static bool update_status(const char *message) {
 
     fprintf(json, "}\n");
 
-    fclose(json);
+    /* INFO: Readers such as the WebUI must never observe a partially written file. */
+    bool json_written = !ferror(json);
+    if (fclose(json) != 0) json_written = false;
+
+    if (!json_written || rename(STATE_JSON_PATH ".tmp", STATE_JSON_PATH) == -1) {
+      PLOGE("failed to write state.json");
+
+      unlink(STATE_JSON_PATH ".tmp");
+    }
   } else {
-    if (remove("/data/adb/rezygisk/state.json") == -1) {
+    if (remove(STATE_JSON_PATH) == -1 && errno != ENOENT) {
       PLOGE("failed to remove state.json");
     }
   }
@@ -1096,6 +1439,16 @@ void init_monitor() {
 
   monitor_events_register_event(sigchld_listener_callback, sigchld_signal_fd, EPOLLIN | EPOLLET);
 
+  /* Optional: once the system quiesces, release init to hide the ptrace signal,
+     while still catching restarts via zygote pidfds. Disabled cleanly (init
+     stays attached for the whole session) if the kernel lacks pidfd/timerfd or
+     the user dropped the kill-switch marker. */
+  idle_detach_enabled = setup_idle_detach();
+  if (idle_detach_enabled)
+    LOGI("Idle-detach enabled: init will be released once zygotes are injected and the system is quiescent");
+  else
+    LOGI("Idle-detach disabled: init stays attached for the whole session");
+
   monitor_events_loop();
 
   /* INFO: Once it stops the loop, we cannot access the epool data, so we
@@ -1103,26 +1456,19 @@ void init_monitor() {
   rezygiskd_listener_stop();
   sigchld_listener_stop();
 
+  close_zygote_pidfds();
+  if (quiescence_timer_fd >= 0) {
+    close(quiescence_timer_fd);
+    quiescence_timer_fd = -1;
+  }
+
   if (status64.daemon_info) free(status64.daemon_info);
   if (status64.daemon_error_info) free(status64.daemon_error_info);
   if (status32.daemon_info) free(status32.daemon_info);
   if (status32.daemon_error_info) free(status32.daemon_error_info);
 
-  if (environment_information64.root_impl) free((void *)environment_information64.root_impl);
-  if (environment_information64.modules) {
-    for (uint32_t i = 0; i < environment_information64.modules_len; i++) {
-      free((void *)environment_information64.modules[i]);
-    }
-    free((void *)environment_information64.modules);
-  }
-
-  if (environment_information32.root_impl) free((void *)environment_information32.root_impl);
-  if (environment_information32.modules) {
-    for (uint32_t i = 0; i < environment_information32.modules_len; i++) {
-      free((void *)environment_information32.modules[i]);
-    }
-    free((void *)environment_information32.modules);
-  }
+  free_environment_information(&environment_information64);
+  free_environment_information(&environment_information32);
 
   LOGI("Terminating ReZygisk monitor");
 }

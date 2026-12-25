@@ -5,13 +5,11 @@ Signing tool for ReZygisk module.
 Implements module signing according to the following scheme:
   - machikado: per-architecture runtime file signatures
   - misaki: whole-module signature
-  - sha256: per-file SHA-256 hashes
 """
 
 import sys
 import os
 import struct
-import hashlib
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -90,27 +88,6 @@ def sign_machikado(module_dir: str, sig_name: str, abi: str, is_64bit: bool, pri
   print(f"  Signed {sig_name}")
 
 
-def compute_sha256_hashes(module_dir: str):
-  """Compute SHA-256 hash for every file in the module directory."""
-
-  root = Path(module_dir)
-  for fpath in sorted(root.rglob('*')):
-    if not fpath.is_file(): continue
-
-    # INFO: Don't hash the sha256 files themselves
-    if fpath.suffix == '.sha256': continue
-
-    md = hashlib.sha256()
-    with open(fpath, 'rb') as f:
-      while True:
-        chunk = f.read(4096)
-        if not chunk: break
-
-        md.update(chunk)
-
-    hash_file = Path(str(fpath) + ".sha256")
-    hash_file.write_text(md.hexdigest())
-
 def sign_misaki(module_dir: str, private_key_bytes: bytes, public_key_bytes: bytes):
   """Sign misaki.sig for the entire module."""
 
@@ -157,9 +134,6 @@ def main():
     for name in ["machikado.arm64", "machikado.arm", "machikado.x86_64", "machikado.x86"]:
       (root / name).touch()
 
-    # INFO: Compute SHA256 hashes
-    compute_sha256_hashes(module_dir)
-
     (root / "misaki.sig").touch()
 
     return
@@ -181,12 +155,8 @@ def main():
   sign_machikado(module_dir, "machikado.x86_64", "x86_64", True, private_key_bytes, public_key_bytes)
   sign_machikado(module_dir, "machikado.x86", "x86", False, private_key_bytes, public_key_bytes)
 
-  # INFO: Compute SHA256 hashes for all files (including machikado)
-  compute_sha256_hashes(module_dir)
-
   print("===   At the kitsune's wedding   ===")
 
-  # INFO: Sign misaki, that is excluded from sha256
   sign_misaki(module_dir, private_key_bytes, public_key_bytes)
 
 if __name__ == '__main__':

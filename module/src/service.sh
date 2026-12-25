@@ -17,12 +17,21 @@ fi
 cd "$MODDIR"
 
 if [ ! -f "/data/adb/treat_wheel/disabled" ]; then
-  case "$(uname -m)" in
-    aarch64|arm64) WHEEL_ARCH=arm64-v8a ;;
-    armv7l|armv8l|arm) WHEEL_ARCH=armeabi-v7a ;;
-    x86_64|amd64) WHEEL_ARCH=x86_64 ;;
-    i686|i386|x86) WHEEL_ARCH=x86 ;;
-    *) WHEEL_ARCH= ;;
+  # INFO: The primary ABI is used rather than the kernel's, as 64-bit kernels may run a 32-bit-only userspace
+  case "$(getprop ro.product.cpu.abi)" in
+    arm64-v8a) WHEEL_ARCH=arm64-v8a ;;
+    armeabi-v7a|armeabi) WHEEL_ARCH=armeabi-v7a ;;
+    x86_64) WHEEL_ARCH=x86_64 ;;
+    x86) WHEEL_ARCH=x86 ;;
+    *)
+      case "$(uname -m)" in
+        aarch64|arm64) WHEEL_ARCH=arm64-v8a ;;
+        armv7l|armv8l|arm) WHEEL_ARCH=armeabi-v7a ;;
+        x86_64|amd64) WHEEL_ARCH=x86_64 ;;
+        i686|i386|x86) WHEEL_ARCH=x86 ;;
+        *) WHEEL_ARCH= ;;
+      esac
+      ;;
   esac
 
   WHEEL_BINARY="$MODDIR/meow-wheel/cmd/$WHEEL_ARCH/treat-wheel"

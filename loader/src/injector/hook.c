@@ -41,6 +41,7 @@ enum {
   SERVER_FORK_AND_SPECIALIZE,
   DO_REVERT_UNMOUNT,
   SKIP_FD_SANITIZATION,
+  FORK_ATTEMPTED,
 
   FLAG_MAX
 };
@@ -49,6 +50,7 @@ enum {
 #define MAX_REGISTER_INFO 64
 #define MAX_IGNORE_INFO 64
 #define MAX_EXEMPTED_FDS 128
+#define MAX_JNI_HOOKS_PER_CALL 32
 
 struct register_info {
   regex_t regex;
@@ -110,8 +112,24 @@ DCL_PRE_POST(nativeForkSystemServer);
 
 #undef DCL_PRE_POST
 
+/* INFO: Without our own fork (nativeSpecializeAppProcess) the current process is the one
+           being specialized. After a fork, only pid 0 is the child: a failed fork (-1)
+           leaves us in Zygote. */
 static inline bool is_zygote_child(struct zygisk_context *ctx) {
-  return ctx->pid <= 0;
+  return FLAG_GET(ctx, FORK_ATTEMPTED) ? ctx->pid == 0 : true;
+}
+
+static void rz_release_process_name(struct zygisk_context *ctx) {
+  if (ctx->process && ctx->args.app->nice_name && *ctx->args.app->nice_name)
+    (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->nice_name, ctx->process);
+
+  ctx->process = NULL;
+}
+
+static void rz_acquire_process_name(struct zygisk_context *ctx) {
+  jstring nice_name = ctx->args.app->nice_name ? *ctx->args.app->nice_name : NULL;
+
+  ctx->process = nice_name ? (*ctx->env)->GetStringUTFChars(ctx->env, nice_name, NULL) : NULL;
 }
 
 struct plt_hook_entry {
@@ -239,7 +257,7 @@ static bool update_mnt_ns(enum mount_namespace_state mns_state, bool dry_run) {
            is non-0, or in other words, if we (libzygisk.so) already forked.
 */
 DCL_HOOK_FUNC(int, fork) {
-  return (g_ctx && g_ctx->pid >= 0) ? g_ctx->pid : old_fork();
+  return (g_ctx && FLAG_GET(g_ctx, FORK_ATTEMPTED)) ? g_ctx->pid : old_fork();
 }
 
 /* INFO: file_path is a std::string in the actual class. We represent it as opaque bytes. */
@@ -395,7 +413,8 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
     return;
   }
 
-  JNINativeMethod hooks[32];
+  JNINativeMethod hooks[MAX_JNI_HOOKS_PER_CALL];
+  int hooked_indexes[MAX_JNI_HOOKS_PER_CALL];
   size_t hooks_count = 0;
 
   for (int i = 0; i < numMethods; i++) {
@@ -427,9 +446,18 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
       continue;
     }
 
+    if (hooks_count >= MAX_JNI_HOOKS_PER_CALL) {
+      LOGE("Too many JNI hooks for %s, skipping %s%s", clz, nm->name, nm->signature);
+      nm->fnPtr = NULL;
+
+      (*env)->DeleteLocalRef(env, method);
+
+      continue;
+    }
+
     void *art_method = amethod_from_reflected_method(env, method);
-    if (hooks_count < 32)
-      hooks[hooks_count++] = *nm;
+    hooked_indexes[hooks_count] = i;
+    hooks[hooks_count++] = *nm;
 
     void *orig = amethod_get_data((uintptr_t)art_method);
     nm->fnPtr = orig;
@@ -445,7 +473,17 @@ void hook_jni_methods(JNIEnv *env, const char *clz, JNINativeMethod *methods, in
     return;
   }
 
-  (*env)->RegisterNatives(env, clazz, hooks, (jint)hooks_count);
+  /* INFO: Callers treat a non-NULL fnPtr as "hooked", so on failure none of them may keep one. */
+  if ((*env)->RegisterNatives(env, clazz, hooks, (jint)hooks_count) != JNI_OK) {
+    (*env)->ExceptionClear(env);
+
+    LOGE("Failed to register JNI hooks for %s", clz);
+
+    for (size_t i = 0; i < hooks_count; i++) {
+      methods[hooked_indexes[i]].fnPtr = NULL;
+    }
+  }
+
   (*env)->DeleteLocalRef(env, clazz);
 }
 
@@ -464,10 +502,9 @@ static void initialize_jni_hook(void) {
 
     for (size_t i = 0; i < maps->length; i++) {
       struct map_entry *map = &maps->maps[i];
-      if (map->path && !strstr(map->path, "/libnativehelper.so")) continue;
+      if (!map->path || !strstr(map->path, "/libnativehelper.so")) continue;
 
-      /* TODO: Add RTLD_NOLOAD? */
-      void *handle = dlopen(map->path, RTLD_LAZY);
+      void *handle = dlopen(map->path, RTLD_LAZY | RTLD_NOLOAD);
       if (!handle) {
         LOGE("Failed to dlopen %s: %s", map->path, dlerror());
 
@@ -860,6 +897,13 @@ struct meow_wheel_api {
 
 extern void meow_wheel_module_entry(struct meow_wheel_api *, JNIEnv *);
 
+/* INFO: Meow Wheel's denylist logic inversion switches mount namespaces through ReZygiskd.
+           Its bundled client targets an obsolete socket path, so it is routed here instead. */
+bool mw_rezygiskd_update_mns(enum mount_namespace_state mns_state, char *buf, size_t buf_size);
+bool mw_rezygiskd_update_mns(enum mount_namespace_state mns_state, char *buf, size_t buf_size) {
+  return rezygiskd_update_mns(mns_state, buf, buf_size);
+}
+
 static struct rezygisk_api *wheel_host_api;
 static struct meow_wheel_api wheel_api;
 
@@ -924,7 +968,9 @@ static void rz_fork_pre(struct zygisk_context *ctx) {
               First block SIGCHLD, unblock after original fork is done.
   */
   sigmask(SIG_BLOCK, SIGCHLD);
+  FLAG_SET(ctx, FORK_ATTEMPTED);
   ctx->pid = old_fork();
+  if (ctx->pid == -1) PLOGE("fork");
   if (ctx->pid != 0 || FLAG_GET(ctx, SKIP_FD_SANITIZATION)) return;
 
   /* INFO: Record all open fds */
@@ -1186,29 +1232,25 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
                app's process data directory, which is the UID of the
                app itself, which root implementations actually use.
     */
-    const char *data_dir = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, NULL);
+    /* INFO: On failure the isolated UID itself is used, so the process still goes
+               through the DenyList check and the modules instead of skipping both. */
+    const char *data_dir = *ctx->args.app->app_data_dir ? (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, NULL) : NULL;
     if (!data_dir) {
-      LOGE("Failed to get app data directory");
-
-      return;
-    }
-
-    struct stat st;
-    if (stat(data_dir, &st) == -1) {
-      PLOGE("Failed to stat app data directory [%s]", data_dir);
+      LOGE("Failed to get app data directory of isolated service %d", uid);
+    } else {
+      struct stat st;
+      if (stat(data_dir, &st) == -1) {
+        PLOGE("Failed to stat app data directory [%s]", data_dir);
+      } else {
+        uid = st.st_uid;
+        LOGD("Isolated service being related to UID %d, app data dir: %s", uid, data_dir);
+      }
 
       (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
-
-      return;
     }
-
-    uid = st.st_uid;
-    LOGD("Isolated service being related to UID %d, app data dir: %s", uid, data_dir);
-
-    (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->app_data_dir, data_dir);
   }
 
-  ctx->info_flags = rezygiskd_get_process_flags(uid, ctx->process);
+  ctx->info_flags = rezygiskd_get_process_flags(uid, ctx->process ? ctx->process : "");
   /* INFO: To ensure we are really using a clean mount namespace, we use
               the first process it as reference for clean mount namespace,
               before it even does something, so that it will be clean yet
@@ -1280,13 +1322,12 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
 static void rz_app_specialize_post(struct zygisk_context *ctx) {
   rz_run_modules_post(ctx);
 
-  /* INFO: Allow the process name string to be released */
-  (*ctx->env)->ReleaseStringUTFChars(ctx->env, *ctx->args.app->nice_name, ctx->process);
+  rz_release_process_name(ctx);
   g_ctx = NULL;
 }
 
 static void rz_nativeSpecializeAppProcess_pre(struct zygisk_context *ctx) {
-  ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
+  rz_acquire_process_name(ctx);
   LOGV("pre specialize [%s]", ctx->process);
 
   FLAG_SET(ctx, SKIP_FD_SANITIZATION);
@@ -1321,7 +1362,7 @@ static void rz_nativeForkSystemServer_post(struct zygisk_context *ctx) {
 }
 
 static void rz_nativeForkAndSpecialize_pre(struct zygisk_context *ctx) {
-  ctx->process = (*ctx->env)->GetStringUTFChars(ctx->env, *ctx->args.app->nice_name, NULL);
+  rz_acquire_process_name(ctx);
   LOGV("pre forkAndSpecialize [%s]", ctx->process);
   FLAG_SET(ctx, APP_FORK_AND_SPECIALIZE);
 
@@ -1336,6 +1377,9 @@ static void rz_nativeForkAndSpecialize_post(struct zygisk_context *ctx) {
   if (ctx->pid == 0) {
     LOGV("post forkAndSpecialize [%s]", ctx->process);
     rz_app_specialize_post(ctx);
+  } else {
+    /* INFO: Zygote itself must release the name too, or it leaks on every fork. */
+    rz_release_process_name(ctx);
   }
 
   rz_fork_post(ctx);

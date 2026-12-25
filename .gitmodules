@@ -6,5 +6,5 @@
 	url = https://github.com/ThePedroo/CSOLoader
 [submodule "third_party/meow-wheel"]
 	path = third_party/meow-wheel
-	url = https://github.com/MeowDump/Meow-Wheel.git
+	url = https://github.com/monadump/Meow-Wheel.git
 	branch = wip

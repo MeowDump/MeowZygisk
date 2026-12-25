@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
 
 #include <linux/un.h>
@@ -12,7 +13,7 @@
 
 #include "daemon.h"
 
-#define SOCKET_FILE_NAME LP_SELECT("cp32", "cp64") ".sock"
+#define SOCKET_NAME LP_SELECT("rezygisk_cp32", "rezygisk_cp64")
 
 static int rezygiskd_connect(uint8_t retry) {
   struct sockaddr_un addr = {
@@ -25,7 +26,8 @@ static int rezygiskd_connect(uint8_t retry) {
     Sources:
      - https://pubs.opengroup.org/onlinepubs/009696699/basedefs/sys/un.h.html
   */
-  strcpy(addr.sun_path, TMP_PATH "/" SOCKET_FILE_NAME);
+  addr.sun_path[0] = '\0';
+  strcpy(addr.sun_path + 1, SOCKET_NAME);
 
   retry++;
   while (--retry) {
@@ -36,7 +38,8 @@ static int rezygiskd_connect(uint8_t retry) {
       return -1;
     }
 
-    int ret = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(SOCKET_NAME));
+    int ret = connect(fd, (struct sockaddr *)&addr, addr_len);
     if (ret == -1) {
       PLOGE("connect (retry: %d)", retry);
 

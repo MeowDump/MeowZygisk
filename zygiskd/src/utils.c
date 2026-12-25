@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -28,7 +29,7 @@ bool switch_mount_namespace(pid_t pid) {
 
   int nsfd = open(path, O_RDONLY | O_CLOEXEC);
   if (nsfd == -1) {
-    LOGE("Failed to open nsfd: %s", strerror(errno));
+    LOGE("Failed to open %s: %s", path, strerror(errno));
 
     return false;
   }
@@ -87,6 +88,8 @@ void set_socket_create_context(const char *restrict context) {
     if (fwrite(context, 1, strlen(context), sockcreate) != strlen(context)) {
       LOGE("Failed to write to tid sockcreate with %d: %s", errno, strerror(errno));
 
+      fclose(sockcreate);
+
       return;
     }
 
@@ -94,14 +97,14 @@ void set_socket_create_context(const char *restrict context) {
 }
 
 static bool get_current_attr(char *restrict output, size_t size) {
-  FILE *current = fopen("/proc/self/attr/current", "r");
+  FILE *current = fopen("/proc/self/attr/current", "re");
   if (current == NULL) {
     LOGE("fopen: %s", strerror(errno));
 
     return false;
   }
 
-  size_t ret = fread(output, 1, size, current);
+  size_t ret = fread(output, 1, size - 1, current);
   if (ferror(current)) {
     LOGE("fread: %s", strerror(errno));
 
@@ -132,7 +135,7 @@ void unix_datagram_sendto(const char *restrict path, const void *restrict buf, s
   };
   strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
 
-  int socket_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  int socket_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (socket_fd == -1) {
     LOGE("socket: %s", strerror(errno));
 
@@ -171,13 +174,7 @@ int chcon(const char *restrict path, const char *context) {
 }
 
 int unix_listener_from_path(const char *restrict path) {
-  if (remove(path) == -1 && errno != ENOENT) {
-    LOGE("remove: %s", strerror(errno));
-
-    return -1;
-  }
-
-  int socket_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  int socket_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (socket_fd == -1) {
     LOGE("socket: %s", strerror(errno));
 
@@ -187,9 +184,12 @@ int unix_listener_from_path(const char *restrict path) {
   struct sockaddr_un addr = {
     .sun_family = AF_UNIX
   };
-  strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+  size_t name_len = strnlen(path, sizeof(addr.sun_path) - 1);
+  addr.sun_path[0] = '\0';
+  memcpy(addr.sun_path + 1, path, name_len);
+  socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
 
-  if (bind(socket_fd, (struct sockaddr *)&addr, sizeof(struct sockaddr_un)) == -1) {
+  if (bind(socket_fd, (struct sockaddr *)&addr, addr_len) == -1) {
     LOGE("bind: %s", strerror(errno));
 
     close(socket_fd);
@@ -197,16 +197,13 @@ int unix_listener_from_path(const char *restrict path) {
     return -1;
   }
 
-  if (listen(socket_fd, 2) == -1) {
+  if (listen(socket_fd, 32) == -1) {
     LOGE("listen: %s", strerror(errno));
 
     close(socket_fd);
 
     return -1;
   }
-
-  if (chcon(path, "u:object_r:zygisk_file:s0") == -1)
-    LOGW("chcon (non-fatal): %s", strerror(errno));
 
   return socket_fd;
 }
@@ -234,7 +231,11 @@ ssize_t write_fd(int fd, int sendfd) {
 
   memcpy(CMSG_DATA(cmsg), &sendfd, sizeof(int));
 
-  ssize_t ret = sendmsg(fd, &msg, 0);
+  ssize_t ret;
+  do {
+    ret = sendmsg(fd, &msg, MSG_NOSIGNAL);
+  } while (ret == -1 && errno == EINTR);
+
   if (ret == -1) {
     LOGE("sendmsg: %s", strerror(errno));
 
@@ -247,10 +248,10 @@ ssize_t write_fd(int fd, int sendfd) {
 int read_fd(int fd) {
   char cmsgbuf[CMSG_SPACE(sizeof(int))];
 
-  int cnt = 1;
+  char buf[1] = { 0 };
   struct iovec iov = {
-    .iov_base = &cnt,
-    .iov_len = sizeof(cnt)
+    .iov_base = buf,
+    .iov_len = sizeof(buf)
   };
 
   struct msghdr msg = {
@@ -260,9 +261,13 @@ int read_fd(int fd) {
     .msg_controllen = sizeof(cmsgbuf)
   };
 
-  ssize_t ret = recvmsg(fd, &msg, MSG_WAITALL);
-  if (ret == -1) {
-    LOGE("recvmsg: %s", strerror(errno));
+  ssize_t ret;
+  do {
+    ret = recvmsg(fd, &msg, MSG_WAITALL | MSG_CMSG_CLOEXEC);
+  } while (ret == -1 && errno == EINTR);
+
+  if (ret <= 0) {
+    if (ret == -1) LOGE("recvmsg: %s", strerror(errno));
 
     return -1;
   }
@@ -287,14 +292,50 @@ int read_fd(int fd) {
   return sendfd;
 }
 
+static ssize_t write_all(int fd, const void *buf, size_t len) {
+  size_t written = 0;
+  while (written < len) {
+    ssize_t ret = write(fd, (const char *)buf + written, len - written);
+    if (ret == -1) {
+      if (errno == EINTR) continue;
+
+      return -1;
+    }
+
+    if (ret == 0) break;
+
+    written += (size_t)ret;
+  }
+
+  return (ssize_t)written;
+}
+
+static ssize_t read_all(int fd, void *buf, size_t len) {
+  size_t read_bytes = 0;
+  while (read_bytes < len) {
+    ssize_t ret = read(fd, (char *)buf + read_bytes, len - read_bytes);
+    if (ret == -1) {
+      if (errno == EINTR) continue;
+
+      return -1;
+    }
+
+    if (ret == 0) break;
+
+    read_bytes += (size_t)ret;
+  }
+
+  return (ssize_t)read_bytes;
+}
+
 #define write_func(type)                    \
   ssize_t write_## type(int fd, type val) { \
-    return write(fd, &val, sizeof(type));   \
+    return write_all(fd, &val, sizeof(type)); \
   }
 
 #define read_func(type)                     \
   ssize_t read_## type(int fd, type *val) { \
-    return read(fd, val, sizeof(type));     \
+    return read_all(fd, val, sizeof(type));   \
   }
 
 write_func(size_t)
@@ -308,15 +349,15 @@ read_func(uint8_t)
 
 ssize_t write_string(int fd, const char *restrict str) {
   size_t str_len = strlen(str);
-  ssize_t written_bytes = write(fd, &str_len, sizeof(size_t));
+  ssize_t written_bytes = write_all(fd, &str_len, sizeof(size_t));
   if (written_bytes != sizeof(size_t)) {
     LOGE("Failed to write string length: Not all bytes were written (%zd != %zu).", written_bytes, sizeof(size_t));
 
     return -1;
   }
 
-  written_bytes = write(fd, str, str_len);
-  if ((size_t)written_bytes != str_len) {
+  written_bytes = write_all(fd, str, str_len);
+  if (written_bytes == -1 || (size_t)written_bytes != str_len) {
     LOGE("Failed to write string: Not all bytes were written.");
 
     return -1;
@@ -327,27 +368,27 @@ ssize_t write_string(int fd, const char *restrict str) {
 
 ssize_t read_string(int fd, char *restrict buf, size_t buf_size) {
   size_t str_len = 0;
-  ssize_t read_bytes = read(fd, &str_len, sizeof(size_t));
+  ssize_t read_bytes = read_all(fd, &str_len, sizeof(size_t));
   if (read_bytes != (ssize_t)sizeof(size_t)) {
     LOGE("Failed to read string length: Not all bytes were read (%zd != %zu).", read_bytes, sizeof(size_t));
 
     return -1;
   }
 
-  if (str_len > buf_size - 1) {
+  if (buf_size == 0 || str_len > buf_size - 1) {
     LOGE("Failed to read string: Buffer is too small (%zu > %zu - 1).", str_len, buf_size);
 
     return -1;
   }
 
-  read_bytes = read(fd, buf, str_len);
+  read_bytes = read_all(fd, buf, str_len);
   if (read_bytes != (ssize_t)str_len) {
     LOGE("Failed to read string: Promised bytes doesn't exist (%zd != %zu).", read_bytes, str_len);
 
     return -1;
   }
 
-  if (str_len > 0) buf[str_len] = '\0';
+  buf[str_len] = '\0';
 
   return read_bytes;
 }
@@ -357,7 +398,9 @@ bool exec_command(char *restrict buf, size_t len, const char *restrict file, con
   int link[2];
   pid_t pid;
 
-  if (pipe(link) == -1) {
+  if (len == 0) return false;
+
+  if (pipe2(link, O_CLOEXEC) == -1) {
     LOGE("pipe: %s", strerror(errno));
 
     return false;
@@ -387,14 +430,17 @@ bool exec_command(char *restrict buf, size_t len, const char *restrict file, con
   } else {
     close(link[1]);
 
-    ssize_t nbytes = read(link[0], buf, len);
-    if (nbytes > 0) buf[nbytes - 1] = '\0';
-    /* INFO: If something went wrong, at least we must ensure it is NULL-terminated */
-    else buf[0] = '\0';
+    ssize_t nbytes = read_all(link[0], buf, len - 1);
+    if (nbytes < 0) nbytes = 0;
+    buf[nbytes] = '\0';
 
-    wait(NULL);
+    char *newline = strchr(buf, '\n');
+    if (newline) *newline = '\0';
 
     close(link[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR);
   }
 
   return true;
@@ -422,7 +468,7 @@ int non_blocking_execv(const char *restrict file, char *const argv[]) {
   int link[2];
   pid_t pid;
 
-  if (pipe(link) == -1) {
+  if (pipe2(link, O_CLOEXEC) == -1) {
     LOGE("pipe: %s", strerror(errno));
 
     return -1;
@@ -430,6 +476,9 @@ int non_blocking_execv(const char *restrict file, char *const argv[]) {
 
   if ((pid = fork()) == -1) {
     LOGE("fork: %s", strerror(errno));
+
+    close(link[0]);
+    close(link[1]);
 
     return -1;
   }
@@ -728,6 +777,10 @@ bool umount_root(struct root_impl impl) {
   return true;
 }
 
+static void reap_child(pid_t pid) {
+  while (waitpid(pid, NULL, 0) == -1 && errno == EINTR);
+}
+
 int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl impl) {
   static int clean_namespace_fd = -1;
   static int mounted_namespace_fd = -1;
@@ -736,7 +789,7 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
   if (mns_state == Mounted && mounted_namespace_fd != -1) return mounted_namespace_fd;
 
   int sockets[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == -1) {
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == -1) {
     LOGE("socketpair: %s", strerror(errno));
 
     return -1;
@@ -768,9 +821,25 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
     }
 
     if (mns_state == Clean) {
-      unshare(CLONE_NEWNS);
+      /* INFO: The copied namespace keeps the shared peer groups of the original one,
+                 so it must be made a slave before unmounting, otherwise the unmounts
+                 would propagate back to Zygote's namespace. */
+      if (unshare(CLONE_NEWNS) == -1 || mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL) == -1) {
+        LOGE("Failed to create a private mount namespace: %s", strerror(errno));
 
-      if (!umount_root(impl)) {
+        if (write_uint8_t(socket_child, 0) == -1)
+          LOGE("Failed to write to socket_child: %s", strerror(errno));
+
+        goto finalize_mns_fork;
+      }
+
+      /* INFO: The user may disable ReZygisk's own root/module unmounting (for
+                 example to let a dedicated denylist module handle it) by creating
+                 this marker. The private, slaved namespace above is still created,
+                 so another module can perform the unmounts within it. */
+      if (access("/data/adb/rezygisk/disable_module_unmount", F_OK) == 0) {
+        LOGI("Module unmounting disabled by marker; leaving mounts in place for another module to handle");
+      } else if (!umount_root(impl)) {
         LOGE("Failed to umount root");
 
         if (write_uint8_t(socket_child, 0) == -1)
@@ -801,18 +870,11 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
   close(socket_child);
 
   uint8_t has_succeeded = 0;
-  if (read_uint8_t(socket_parent, &has_succeeded) == -1) {
-    LOGE("Failed to read from socket_parent: %s", strerror(errno));
+  if (read_uint8_t(socket_parent, &has_succeeded) != sizeof(has_succeeded) || !has_succeeded) {
+    LOGE("Failed to prepare %s mount namespace for pid %d", mns_state == Clean ? "clean" : "mounted", pid);
 
     close(socket_parent);
-
-    return -1;
-  }
-
-  if (!has_succeeded) {
-    LOGE("Failed to umount root");
-
-    close(socket_parent);
+    reap_child(fork_pid);
 
     return -1;
   }
@@ -820,35 +882,17 @@ int save_mns_fd(int pid, enum MountNamespaceState mns_state, struct root_impl im
   char ns_path[PATH_MAX];
   snprintf(ns_path, PATH_MAX, "/proc/%d/ns/mnt", fork_pid);
 
-  int ns_fd = open(ns_path, O_RDONLY);
-  if (ns_fd == -1) {
-    LOGE("open: %s", strerror(errno));
+  int ns_fd = open(ns_path, O_RDONLY | O_CLOEXEC);
+  int open_errno = errno;
 
-    close(socket_parent);
-
-    return -1;
-  }
-
-  uint8_t opened_signal = 1;
-  if (write_uint8_t(socket_parent, opened_signal) == -1) {
+  if (write_uint8_t(socket_parent, 1) == -1)
     LOGE("Failed to write to socket_parent: %s", strerror(errno));
 
-    close(ns_fd);
-    close(socket_parent);
+  close(socket_parent);
+  reap_child(fork_pid);
 
-    return -1;
-  }
-
-  if (close(socket_parent) == -1) {
-    LOGE("Failed to close socket_parent: %s", strerror(errno));
-
-    close(ns_fd);
-
-    return -1;
-  }
-
-  if (waitpid(fork_pid, NULL, 0) == -1) {
-    LOGE("waitpid: %s", strerror(errno));
+  if (ns_fd == -1) {
+    LOGE("open %s: %s", ns_path, strerror(open_errno));
 
     return -1;
   }

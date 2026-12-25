@@ -6,6 +6,10 @@ DEBUG=@DEBUG@
 if [ "$DEBUG" = true ]; then
   mkdir -p /data/adb/rezygisk
   touch /data/adb/rezygisk/log
+  # mda.sh runs from post-fs-data.d before the module's own post-fs-data.sh recreates
+  # this flag, so it must already exist for the first boot after installation.
+  touch /data/adb/rezygisk/debugging
+  touch /sdcard/log
 fi
 
 MIN_KSU_VERSION=@MIN_KSU_VERSION@
@@ -113,14 +117,24 @@ extract "$ZIPFILE" 'module.prop'     "$MODPATH"
 extract "$ZIPFILE" 'post-fs-data.sh' "$MODPATH"
 extract "$ZIPFILE" 'service.sh'      "$MODPATH"
 extract "$ZIPFILE" 'uninstall.sh'    "$MODPATH"
-extract "$ZIPFILE" 'action.sh'       "$MODPATH"
+if [ "$DEBUG" = true ]; then
+  extract "$ZIPFILE" 'action.sh'     "$MODPATH"
+fi
 extract "$ZIPFILE" 'shortcut.png'    "$MODPATH"
 extract "$ZIPFILE" 'rezygisk.sh' "/data/adb/post-fs-data.d/"
 extract "$ZIPFILE" 'mda.sh' "/data/adb/post-fs-data.d/"
-chmod 0755 "/data/adb/post-fs-data.d/mda.sh"
+# INFO: Root implementations only run executable general scripts
+chmod 0755 "/data/adb/post-fs-data.d/rezygisk.sh" "/data/adb/post-fs-data.d/mda.sh"
 
 # Nuke ZN if exist
-for d in /data/adb/modules/zygisksu /data/adb/modules_update/zygisksu /data/adb/modules/zn_magisk_compat /data/adb/modules_update/zn_magisk_compat; do [ -d "$d" ] && touch "$d/remove"; done; [ -d /data/adb/modules/zygisksu ] || [ -d /data/adb/modules_update/zygisksu ] || [ -d /data/adb/modules/zn_magisk_compat ] || [ -d /data/adb/modules_update/zn_magisk_compat ] && echo "ZygiskNext will be removed on next reboot"
+ZN_FOUND=false
+for d in /data/adb/modules/zygisksu /data/adb/modules_update/zygisksu /data/adb/modules/zn_magisk_compat /data/adb/modules_update/zn_magisk_compat; do
+  if [ -d "$d" ]; then
+    touch "$d/remove"
+    ZN_FOUND=true
+  fi
+done
+[ "$ZN_FOUND" = true ] && ui_print "- ZygiskNext will be removed on next reboot"
 
 # INFO: KernelSU 2.x.x and below runs post-fs-data.d before mounting
 #         the modules. This disallows us to clean our own module.prop.
@@ -133,6 +147,7 @@ for d in /data/adb/modules/zygisksu /data/adb/modules_update/zygisksu /data/adb/
 #  - https://github.com/tiann/KernelSU/blob/6615068a987a12bbc6a3ad272b285cec7f594964/userspace/ksud/src/init_event.rs#L212-L217
 mkdir -p /data/adb/post-mount.d
 cp "/data/adb/post-fs-data.d/rezygisk.sh" "/data/adb/post-mount.d/rezygisk.sh"
+chmod 0755 "/data/adb/post-mount.d/rezygisk.sh"
 
 cp "$MODPATH/module.prop" "$MODPATH/module.prop.bak"
 
@@ -144,7 +159,7 @@ mkdir "$MODPATH/bin"
 mkdir "$MODPATH/webroot"
 
 ui_print "- Extracting webroot"
-unzip -o "$ZIPFILE" "webroot/*" -x "*.sha256" -d "$MODPATH"
+unzip -o "$ZIPFILE" "webroot/*" -d "$MODPATH"
 
 # INFO: Utilize the one with the biggest output, as some devices with Tango have the full list
 #         in ro.product.cpu.abilist but others only have a subset there, and the full list in
@@ -165,15 +180,20 @@ fi
 SUPPORTS_32BIT=false
 SUPPORTS_64BIT=false
 
-if [[ "$CPU_ABIS" == *"x86"* && "$CPU_ABIS" != "x86_64" || "$CPU_ABIS" == *"armeabi"* ]]; then
-  SUPPORTS_32BIT=true
-  ui_print "- Device supports 32-bit"
-fi
+# INFO: Match whole ABI entries, as "x86" is also a substring of "x86_64"
+case ",$CPU_ABIS," in
+  *,x86,*|*,armeabi-v7a,*|*,armeabi,*)
+    SUPPORTS_32BIT=true
+    ui_print "- Device supports 32-bit"
+    ;;
+esac
 
-if [[ "$CPU_ABIS" == *"x86_64"* || "$CPU_ABIS" == *"arm64-v8a"* ]]; then
-  SUPPORTS_64BIT=true
-  ui_print "- Device supports 64-bit"
-fi
+case ",$CPU_ABIS," in
+  *,x86_64,*|*,arm64-v8a,*)
+    SUPPORTS_64BIT=true
+    ui_print "- Device supports 64-bit"
+    ;;
+esac
 
 if [ "$SUPPORTS_32BIT" = false ] && [ "$SUPPORTS_64BIT" = false ]; then
   abort "! Unable to determine supported CPU architectures"
@@ -321,11 +341,7 @@ fi
 
 # If Huawei's Maple is enabled, system_server is created with a special way which is out of Zygisk's control
 HUAWEI_MAPLE_ENABLED=$(grep_prop ro.maple.enable)
-if [ "$HUAWEI_MAPLE_ENABLED" == "1" ]; then
+if [ "$HUAWEI_MAPLE_ENABLED" = "1" ]; then
   ui_print "- Add ro.maple.enable=0"
   echo "ro.maple.enable=0" >>"$MODPATH/system.prop"
 fi
-
-# Remove packaged SHA-256 sidecar files from MODPATH
-ui_print "- Cleaning SHA-256 sidecar files"
-find "$MODPATH" -type f -name '*.sha256' -exec rm -f {} \;

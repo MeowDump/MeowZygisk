@@ -1,6 +1,6 @@
 {
-  "versionCode": 4000,
-  "version": "v4",
-  "zipUrl": "https://github.com/MeowDump/MeowZygisk/releases/download/v4/v4-MeowZygisk-09-11-2026.zip",
+  "versionCode": 5000,
+  "version": "v5",
+  "zipUrl": "https://github.com/MeowDump/MeowZygisk/releases/download/v5/v5-MeowZygisk.zip",
   "changelog": "https://raw.githubusercontent.com/MeowDump/MeowZygisk/refs/heads/main/changelog.md"
 }

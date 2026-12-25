@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
         with:
           submodules: "recursive"
           fetch-depth: 0
@@ -33,7 +33,7 @@ jobs:
         run: make all -j$(nproc)
 
       - name: Rename release
-        run: mv build/out/MeowZygisk-*-release.zip "build/out/MeowZygisk-release-${{ github.run_number }}.zip"
+        run: mv build/out/MeowZygisk-*-release.zip "build/out/MeowZygisk-test-${{ github.run_number }}.zip"
 
       - name: Rename debug
         run: mv build/out/MeowZygisk-*-debug.zip "build/out/MeowZygisk-debug-${{ github.run_number }}.zip"
@@ -41,7 +41,7 @@ jobs:
       - name: Upload release
         uses: actions/upload-artifact@v7
         with:
-          path: "build/out/MeowZygisk-release-${{ github.run_number }}.zip"
+          path: "build/out/MeowZygisk-test-${{ github.run_number }}.zip"
           archive: false
 
       - name: Upload debug

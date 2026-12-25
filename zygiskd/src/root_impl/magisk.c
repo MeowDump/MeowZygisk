@@ -58,7 +58,7 @@ void magisk_get_existence(struct root_impl_state *state) {
 
 bool magisk_uid_granted_root(uid_t uid) {
   char sqlite_cmd[256];
-  snprintf(sqlite_cmd, sizeof(sqlite_cmd), "select 1 from policies where uid=%d and policy=2 limit 1", uid);
+  snprintf(sqlite_cmd, sizeof(sqlite_cmd), "select 1 from policies where uid=%u and policy=2 limit 1", (unsigned int)uid);
 
   const char *const argv[] = { "magisk", "--sqlite", sqlite_cmd, NULL };
 
@@ -73,10 +73,20 @@ bool magisk_uid_granted_root(uid_t uid) {
 }
 
 bool magisk_uid_should_umount(const char *const process) {
-  /* INFO: PROCESS_NAME_MAX_LEN already has a +1 for NULL */
-  char sqlite_cmd[59 + PROCESS_NAME_MAX_LEN];
+  /* INFO: The process name comes from the client, so it is embedded as a SQL string
+             literal with single quotes doubled, never as raw SQL. Every character may
+             need escaping, hence twice PROCESS_NAME_MAX_LEN. */
+  char escaped_process[PROCESS_NAME_MAX_LEN * 2];
+  size_t out = 0;
+  for (size_t i = 0; process[i] != '\0' && i < PROCESS_NAME_MAX_LEN - 1; i++) {
+    if (process[i] == '\'') escaped_process[out++] = '\'';
+    escaped_process[out++] = process[i];
+  }
+  escaped_process[out] = '\0';
+
+  char sqlite_cmd[64 + sizeof(escaped_process)];
   /* INFO: Find if process string starts with any data in "process" column */
-  snprintf(sqlite_cmd, sizeof(sqlite_cmd), "SELECT 1 FROM denylist WHERE \"%s\" LIKE process || '%%' LIMIT 1", process);
+  snprintf(sqlite_cmd, sizeof(sqlite_cmd), "SELECT 1 FROM denylist WHERE '%s' LIKE process || '%%' LIMIT 1", escaped_process);
 
   const char *const argv[] = { "magisk", "--sqlite", sqlite_cmd, NULL };
 

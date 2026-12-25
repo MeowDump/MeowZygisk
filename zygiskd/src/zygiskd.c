@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 
 #include <linux/limits.h>
@@ -30,11 +31,13 @@ struct Context {
 #define PATH_MODULES_DIR "/data/adb/modules"
 #define TMP_PATH "/data/adb/rezygisk"
 #define CONTROLLER_SOCKET TMP_PATH "/init_monitor"
-#define PATH_CP_NAME TMP_PATH "/" LP_SELECT("cp32.sock", "cp64.sock")
+#define PATH_CP_NAME LP_SELECT("rezygisk_cp32", "rezygisk_cp64")
 #define ZYGISKD_FILE PATH_MODULES_DIR "/rezygisk/bin/zygiskd" LP_SELECT("32", "64")
 #define ZYGISKD_PATH "/data/adb/modules/rezygisk/bin/zygiskd" LP_SELECT("32", "64")
 #define MAX_MODULE_NAME 128
 #define MEOW_WHEEL_MODULE_NAME "meow-wheel"
+#define CONTROLLER_MESSAGE_MAX 65536
+#define CLIENT_TIMEOUT_SEC 10
 
 #ifdef __aarch64__
   #define ARCH_STR "arm64-v8a"
@@ -181,6 +184,49 @@ static void free_modules(struct Context *restrict context) {
   free(context->modules);
 }
 
+struct controller_message {
+  uint8_t data[CONTROLLER_MESSAGE_MAX];
+  size_t len;
+  bool overflow;
+};
+
+static void controller_message_put(struct controller_message *message, const void *data, size_t len) {
+  if (message->overflow || len > sizeof(message->data) - message->len) {
+    message->overflow = true;
+
+    return;
+  }
+
+  memcpy(message->data + message->len, data, len);
+  message->len += len;
+}
+
+static void controller_message_put_string(struct controller_message *message, const char *str) {
+  uint32_t len = (uint32_t)strlen(str);
+  controller_message_put(message, &len, sizeof(len));
+  controller_message_put(message, str, len);
+}
+
+/* INFO: Each message is sent as a single datagram, so that messages from the 32-bit
+           and 64-bit daemons can never be interleaved in the monitor. */
+static bool controller_message_send(const struct controller_message *message) {
+  if (message->overflow) {
+    LOGE("Controller message exceeds %d bytes, not sending it", CONTROLLER_MESSAGE_MAX);
+
+    return false;
+  }
+
+  unix_datagram_sendto(CONTROLLER_SOCKET, message->data, message->len);
+
+  return true;
+}
+
+static void set_socket_timeout(int fd, time_t seconds) {
+  struct timeval timeout = { .tv_sec = seconds, .tv_usec = 0 };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+}
+
 static int create_daemon_socket(void) {
   set_socket_create_context("u:r:zygote:s0");
 
@@ -189,8 +235,8 @@ static int create_daemon_socket(void) {
 
 static int spawn_companion(char *restrict argv[], char *restrict name, int lib_fd) {
   int sockets[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == -1) {
-    LOGE("Failed creating socket pair.");
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == -1) {
+    LOGE("Failed creating socket pair: %s", strerror(errno));
 
     return -1;
   }
@@ -212,10 +258,10 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
     close(companion_fd);
 
     int status = 0;
-    waitpid(pid, &status, 0);
+    while (waitpid(pid, &status, 0) == -1 && errno == EINTR);
 
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-      LOGE("Exited with status %d", status);
+      LOGE("Companion launcher for \"%s\" exited with status %d", name, status);
 
       close(daemon_fd);
 
@@ -256,7 +302,8 @@ static int spawn_companion(char *restrict argv[], char *restrict name, int lib_f
         return -2;
       }
       case 1: { return daemon_fd; }
-      /* TODO: Should we be closing daemon socket here? (in non-0-and-1 case) */
+      /* INFO: Any other response is a protocol error, so the socket is of no further
+                 use and must be closed to avoid leaking the descriptor. */
       default: {
         close(daemon_fd);
 
@@ -316,41 +363,38 @@ void zygiskd_start(char *restrict argv[]) {
   struct root_impl impl;
   get_impl(&impl);
   if (impl.impl == None || impl.impl == Multiple) {
-    unix_datagram_sendto(CONTROLLER_SOCKET, &(uint8_t){ DAEMON_SET_ERROR_INFO }, sizeof(uint8_t));
-
     const char *msg = NULL;
     if (impl.impl == None) msg = "Unsupported environment: Unknown root implementation";
     else msg = "Unsupported environment: Multiple root implementations found";
 
     LOGE("%s", msg);
 
-    uint32_t msg_len = (uint32_t)strlen(msg);
-    unix_datagram_sendto(CONTROLLER_SOCKET, &msg_len, sizeof(msg_len));
-    unix_datagram_sendto(CONTROLLER_SOCKET, msg, msg_len);
+    struct controller_message message = { .len = 0 };
+    controller_message_put(&message, &(uint8_t){ DAEMON_SET_ERROR_INFO }, sizeof(uint8_t));
+    controller_message_put_string(&message, msg);
+    controller_message_send(&message);
 
     exit(EXIT_FAILURE);
   } else {
     load_modules(&context);
 
-    unix_datagram_sendto(CONTROLLER_SOCKET, &(uint8_t){ DAEMON_SET_INFO }, sizeof(uint8_t));
-
     char impl_name[LONGEST_ROOT_IMPL_NAME];
     stringify_root_impl_name(impl, impl_name);
 
-    uint32_t root_impl_len = (uint32_t)strlen(impl_name);
-    unix_datagram_sendto(CONTROLLER_SOCKET, &root_impl_len, sizeof(root_impl_len));
-    unix_datagram_sendto(CONTROLLER_SOCKET, impl_name, root_impl_len);
+    struct controller_message message = { .len = 0 };
+    controller_message_put(&message, &(uint8_t){ DAEMON_SET_INFO }, sizeof(uint8_t));
+    controller_message_put_string(&message, impl_name);
 
     uint32_t modules_len = (uint32_t)context.len;
-    unix_datagram_sendto(CONTROLLER_SOCKET, &modules_len, sizeof(modules_len));
+    controller_message_put(&message, &modules_len, sizeof(modules_len));
 
     for (size_t i = 0; i < context.len; i++) {
-      uint32_t module_name_len = (uint32_t)strlen(context.modules[i].name);
-      unix_datagram_sendto(CONTROLLER_SOCKET, &module_name_len, sizeof(module_name_len));
-      unix_datagram_sendto(CONTROLLER_SOCKET, context.modules[i].name, module_name_len);
+      controller_message_put_string(&message, context.modules[i].name);
     }
 
-    LOGI("Sent root implementation and modules information to controller socket");
+    if (controller_message_send(&message)) {
+      LOGI("Sent root implementation and modules information to controller socket");
+    }
   }
 
   int socket_fd = create_daemon_socket();
@@ -369,27 +413,32 @@ void zygiskd_start(char *restrict argv[]) {
 
   bool first_process = true;
   while (1) {
-    int client_fd = accept(socket_fd, NULL, NULL);
+    int client_fd = accept4(socket_fd, NULL, NULL, SOCK_CLOEXEC);
     if (client_fd == -1) {
+      if (errno == EINTR || errno == ECONNABORTED || errno == EAGAIN) continue;
+
       LOGE("accept: %s", strerror(errno));
+
+      if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+        sleep(1);
+
+        continue;
+      }
 
       break;
     }
 
+    /* INFO: A client that stalls must not be able to block the daemon forever. */
+    set_socket_timeout(client_fd, CLIENT_TIMEOUT_SEC);
+
     uint8_t action8 = 0;
     ssize_t len = read_uint8_t(client_fd, &action8);
-    if (len == -1) {
-      LOGE("read: %s", strerror(errno));
+    if (len != (ssize_t)sizeof(action8)) {
+      if (len == -1) LOGE("read action: %s", strerror(errno));
 
       close(client_fd);
 
-      break;
-    } else if (len == 0) {
-      LOGI("Client disconnected");
-
-      close(client_fd);
-
-      break;
+      continue;
     }
 
     enum DaemonSocketAction action = (enum DaemonSocketAction)action8;
@@ -580,6 +629,9 @@ void zygiskd_start(char *restrict argv[]) {
         if (module->companion >= 0) {
           LOGI(" - Sending companion fd socket of module \"%s\"", module->name);
 
+          /* INFO: The socket is shared with the companion, which may block on it indefinitely. */
+          set_socket_timeout(client_fd, 0);
+
           if (write_fd(module->companion, client_fd) == -1) {
             LOGE(" - Failed to send companion fd socket of module \"%s\"", module->name);
 
@@ -619,7 +671,7 @@ void zygiskd_start(char *restrict argv[]) {
           snprintf(module_dir, sizeof(module_dir), "%s/%s", PATH_MODULES_DIR, context.modules[index].name);
         }
 
-        int fd = open(module_dir, O_RDONLY);
+        int fd = open(module_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd == -1) {
           LOGE("Failed opening module directory \"%s\": %s", module_dir, strerror(errno));
 

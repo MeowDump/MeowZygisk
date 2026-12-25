@@ -15,19 +15,6 @@ cd "$MODDIR"
 
 rm -f /data/adb/treat_wheel/status
 
-if [ "$(which magisk)" ]; then
-  for file in ../*; do
-    if [ -d "$file" ] && [ -d "$file/zygisk" ] && ! [ -f "$file/disable" ]; then
-      if [ -f "$file/post-fs-data.sh" ]; then
-        cd "$file"
-        log -p i -t "zygisk-sh" "Manually trigger post-fs-data.sh for $file"
-        sh "$(realpath ./post-fs-data.sh)"
-        cd "$MODDIR"
-      fi
-    fi
-  done
-fi
-
 create_sys_perm() {
   mkdir -p "$1"
   chmod 555 "$1"
@@ -39,7 +26,11 @@ rm -rf "$TMP_PATH"
 
 create_sys_perm $TMP_PATH
 
-sh /data/adb/post-fs-data.d/rezygisk.sh
+if [ "$DEBUG" = true ]; then
+  touch "$TMP_PATH/debugging"
+fi
+
+sh /data/adb/post-fs-data.d/rezygisk.sh || log -p w -t "zygisk-sh" "Unable to reset module.prop"
 
 # INFO: Utilize the one with the biggest output, as some devices with Tango have the full list
 #         in ro.product.cpu.abilist but others only have a subset there, and the full list in
@@ -53,12 +44,24 @@ else
   CPU_ABIS=$CPU_ABIS_PROP1
 fi
 
-if [[ "$CPU_ABIS" == *"arm64-v8a"* || "$CPU_ABIS" == *"x86_64"* ]]; then
-  ./bin/zygisk-ptrace64 monitor &
-else
+case ",$CPU_ABIS," in
+  *,arm64-v8a,*|*,x86_64,*) ./bin/zygisk-ptrace64 monitor & ;;
   # INFO: Device is 32-bit only
+  *) ./bin/zygisk-ptrace32 monitor & ;;
+esac
 
-  ./bin/zygisk-ptrace32 monitor &
+# INFO: Started after the monitor, so slow scripts of other modules cannot delay it past Zygote's start
+if [ "$(which magisk)" ]; then
+  for file in ../*; do
+    if [ -d "$file" ] && [ -d "$file/zygisk" ] && ! [ -f "$file/disable" ]; then
+      if [ -f "$file/post-fs-data.sh" ]; then
+        cd "$file"
+        log -p i -t "zygisk-sh" "Manually trigger post-fs-data.sh for $file"
+        sh "$(realpath ./post-fs-data.sh)" || log -p w -t "zygisk-sh" "post-fs-data.sh of $file failed"
+        cd "$MODDIR"
+      fi
+    fi
+  done
 fi
 
 exit 0

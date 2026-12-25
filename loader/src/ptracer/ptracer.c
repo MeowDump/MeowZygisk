@@ -254,6 +254,14 @@ bool trace_zygote(int pid, bool tango_flag) {
         WAIT_OR_DIE
 
         ptrace(PTRACE_DETACH, pid, 0, SIGCONT);
+      } else {
+        char status_str[64];
+        parse_status(status, status_str, sizeof(status_str));
+
+        LOGW("Expected SIGCONT, found: %s. Detaching anyway", status_str);
+
+        /* INFO: Forward the pending signal instead of losing it on detach. */
+        ptrace(PTRACE_DETACH, pid, 0, WIFSTOPPED(status) && WPTEVENT(status) == 0 ? WSTOPSIG(status) : 0);
       }
     } else {
       char status_str[64];

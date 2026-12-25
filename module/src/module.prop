@@ -1,10 +1,11 @@
 id=${moduleId}
 name=Meow Zygisk
-version=v4
-versionCode=4000
+version=v5
+versionCode=5000
 author=𝗠𝗘𝗢𝗪𝗻𝗮 💅 & @PerformanC
 description= 
 updateJson=https://raw.githubusercontent.com/MeowDump/MeowZygisk/refs/heads/main/release.json
 banner=https://4kwallpapers.com/images/walls/thumbs_3t/22116.jpg
 webuiIcon=shortcut.png
 managedFeatures=kernel_umount
+gif=https://cdn.dribbble.com/userupload/42236440/file/original-8b4c2917e1e7fe1b71226d8c1f199779.gif

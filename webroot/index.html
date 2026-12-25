@@ -4,9 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#111318">
+  <meta name="theme-color" content="#000000">
   <title>Meow Zygisk</title>
+  <script>
+    // Apply the saved theme before first paint so dark mode never flashes light.
+    (function () {
+      try {
+        var dark = localStorage.getItem('meowzygisk-theme') === 'dark';
+        var root = document.documentElement;
+        root.setAttribute('data-theme', dark ? 'dark' : 'light');
+        root.style.colorScheme = dark ? 'dark' : 'light';
+        root.style.backgroundColor = dark ? '#000000' : '#f7f7fb';
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', dark ? '#000000' : '#f7f7fb');
+      } catch (e) {}
+    })();
+  </script>
   <link rel="preload" href="fonts/material-symbols-rounded.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/custom.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/colors.css">
   <link rel="stylesheet" href="style.css">
@@ -20,10 +35,9 @@
       </div>
       <div class="sidebar-label" data-i18n="menu">MENU</div>
       <nav class="side-nav">
-        <a class="nav-item active" href="#overview"><span class="material-symbols-rounded">space_dashboard</span><span data-i18n="overview">Overview</span></a>
-        <a class="nav-item" href="#visibility-section"><span class="material-symbols-rounded">visibility</span><span data-i18n="runtimeBehaviour">Runtime behaviour</span></a>
-        <a class="nav-item" href="#actions-section"><span class="material-symbols-rounded">tune</span><span data-i18n="actions">Actions</span></a>
-        <a class="nav-item" href="#modules-section"><span class="material-symbols-rounded">extension</span><span data-i18n="loadedModules">Loaded modules</span></a>
+        <button type="button" class="nav-item tab-link active" data-tab="home"><span class="material-symbols-rounded">space_dashboard</span><span data-i18n="overview">Overview</span></button>
+        <button type="button" class="nav-item tab-link" data-tab="hiding"><span class="material-symbols-rounded">visibility_off</span><span data-i18n="runtimeBehaviour">Runtime behaviour</span></button>
+        <button type="button" class="nav-item tab-link" data-tab="modules"><span class="material-symbols-rounded">extension</span><span data-i18n="loadedModules">Loaded modules</span></button>
       </nav>
       <div class="sidebar-spacer"></div>
       <div class="sidebar-tools">
@@ -32,16 +46,17 @@
       <div class="sidebar-footer"><span class="live-dot"></span><span id="sidebar-status">Checking runtime</span></div>
     </aside>
     <main class="main" id="overview">
-      <header class="topbar">
-        <div class="mobile-brand"><span class="brand-mark"><span class="material-symbols-rounded">deployed_code</span></span><a class="brand-github" href="https://github.com/MeowDump/MeowZygisk" target="_blank" rel="noopener noreferrer">Meow Zygisk</a></div>
-        <div class="breadcrumb"><span data-i18n="workspace">Workspace</span><span class="material-symbols-rounded">chevron_right</span><strong data-i18n="overview">Overview</strong></div>
-        <div class="top-actions">
-          <button class="icon-btn" id="lang-btn" title="Language" aria-label="Language" data-i18n-title="language"><span class="material-symbols-rounded">language</span></button>
-          <button class="icon-btn" id="support-btn" title="Donate" aria-label="Donate" data-i18n-title="donate"><span class="material-symbols-rounded">volunteer_activism</span></button>
-          <button class="icon-btn" id="theme-toggle" type="button" title="Change theme" aria-label="Change theme" data-i18n-title="changeTheme" aria-live="polite"><span class="material-symbols-rounded" id="theme-icon">brightness_auto</span></button>
-        </div>
-      </header>
       <div class="page-content">
+        <div class="tab-panel active" data-tab="home">
+        <div class="home-toolbar">
+          <h1 class="home-title" data-i18n="appName">Meow Zygisk</h1>
+          <div class="top-actions">
+            <button class="icon-btn" id="info-btn" type="button" title="Feature guide" aria-label="Feature guide" data-i18n-title="featureGuide"><span class="material-symbols-rounded">help</span></button>
+            <button class="icon-btn" id="lang-btn" title="Language" aria-label="Language" data-i18n-title="language"><span class="material-symbols-rounded">language</span></button>
+            <button class="icon-btn" id="support-btn" title="Donate" aria-label="Donate" data-i18n-title="donate"><span class="material-symbols-rounded">volunteer_activism</span></button>
+            <button class="icon-btn" id="theme-toggle" type="button" title="Change theme" aria-label="Change theme" data-i18n-title="changeTheme" aria-live="polite"><span class="material-symbols-rounded" id="theme-icon">brightness_auto</span></button>
+          </div>
+        </div>
         <section class="hero" id="hero-card" aria-live="polite">
           <div class="hero-leading"><span class="material-symbols-rounded" id="hero-icon">verified</span></div>
           <div class="hero-copy"><div class="hero-label" id="hero-label">Checking Meow Zygisk</div><h2 id="hero-title">Reading runtime state...</h2><p id="hero-description">The dashboard reads the monitor state directly from the device.</p></div>
@@ -70,12 +85,23 @@
           <div class="monitor-device">
             <div class="monitor-device-heading"><h3 data-i18n="deviceInformation">Device information</h3></div>
             <div class="device-grid">
-              <div class="device-item"><span class="material-symbols-rounded">smartphone</span><div><small data-i18n="deviceName">Device</small><strong id="device-name">—</strong></div></div>
-              <div class="device-item"><span class="material-symbols-rounded">android</span><div><small data-i18n="androidVersion">Android</small><strong id="android-version">—</strong></div></div>
+              <div class="device-item device-item-wide"><span class="material-symbols-rounded">smartphone</span><div><small data-i18n="fingerprint">Fingerprint</small><strong id="device-fingerprint">—</strong></div></div>
             </div>
           </div>
           </div>
         </section>
+        <section class="dashboard-section" id="tools-section">
+          <div class="surface-card action-card">
+            <button class="action-row" id="copy-information-btn">
+              <span class="action-icon"><span class="material-symbols-rounded">content_copy</span></span><span class="action-copy"><strong data-i18n="copyInformation">Copy information</strong></span><span class="material-symbols-rounded action-arrow">content_copy</span>
+            </button>
+            <button class="action-row" id="report-bug-btn">
+              <span class="action-icon"><span class="material-symbols-rounded">support_agent</span></span><span class="action-copy"><strong data-i18n="reportBug">Report a bug</strong></span><span class="material-symbols-rounded action-arrow">open_in_new</span>
+            </button>
+          </div>
+        </section>
+        </div>
+        <div class="tab-panel" data-tab="hiding">
         <section class="dashboard-section" id="visibility-section">
           <div class="section-heading"><div><h2 data-i18n="runtimeBehaviour">Runtime behaviour</h2></div></div>
           <div class="surface-card feature-card">
@@ -106,22 +132,27 @@
             <button class="feature-row" type="button" data-feature-setting="disable_custom_font_loading" aria-pressed="false"><span class="feature-icon"><span class="material-symbols-rounded">font_download</span></span><span class="feature-copy"><strong data-i18n="customFonts">Load custom fonts</strong><small data-i18n="customFontsDesc">Allow custom system font loading.</small></span><span class="toggle"><span></span></span></button>
             <button class="feature-row" type="button" data-feature-setting="disable_module_loading_traces_hiding" aria-pressed="false"><span class="feature-icon"><span class="material-symbols-rounded">extension_off</span></span><span class="feature-copy"><strong data-i18n="hideModuleTraces">Hide module loading traces</strong><small data-i18n="hideModuleTracesDesc">Conceal traces generated during module loading.</small></span><span class="toggle"><span></span></span></button>
             <button class="feature-row" type="button" data-feature-setting="disable_frida_traces_hiding" aria-pressed="false"><span class="feature-icon"><span class="material-symbols-rounded">bug_report</span></span><span class="feature-copy"><strong data-i18n="hideFridaTraces">Hide Frida traces</strong><small data-i18n="hideFridaTracesDesc">Conceal injection traces generated by Frida.</small></span><span class="toggle"><span></span></span></button>
+            <div class="pause-warning" id="unmount-warning" hidden role="alert">
+              <div class="pause-warning-icon"><span class="material-symbols-rounded">warning</span></div>
+              <div class="pause-warning-copy">
+                <strong data-i18n="unmountWarningTitle">Disable module unmounting?</strong>
+                <p data-i18n="unmountWarningText">MeowZygisk will stop unmounting root and module traces for denylisted apps. They will stay visible to those apps unless another module handles the unmounting.</p>
+                <div class="pause-warning-actions">
+                  <button class="pause-cancel" id="unmount-cancel" type="button" data-i18n="cancel">Cancel</button>
+                  <button class="pause-confirm" id="unmount-confirm" type="button" data-i18n="disableUnmounting">Disable unmounting</button>
+                </div>
+              </div>
+            </div>
+            <button class="action-row" id="idle-detach-toggle-btn">
+              <span class="action-icon"><span class="material-symbols-rounded">android</span></span><span class="action-copy"><strong data-i18n="idleDetach">Idle detach</strong><small data-i18n="idleDetachDesc">Release the init ptrace attachment once zygotes are injected to reduce detectability. Turn off to keep init attached for the whole session.</small></span><span class="toggle" id="idle-detach-toggle"><span></span></span>
+            </button>
+            <button class="action-row" id="unmount-modules-toggle-btn">
+              <span class="action-icon"><span class="material-symbols-rounded">layers_clear</span></span><span class="action-copy"><strong data-i18n="unmountModules">Unmount modules</strong><small data-i18n="unmountModulesDesc">Let MeowZygisk unmount root &amp; module traces for denylisted apps. Turn off to leave the mounts in place for another module to handle.</small></span><span class="toggle" id="unmount-modules-toggle"><span></span></span>
+            </button>
           </div>
         </section>
-        <section class="dashboard-section" id="actions-section">
-          <div class="section-heading"><div><h2 data-i18n="actions">Actions</h2></div></div>
-          <div class="surface-card action-card">
-            <button class="action-row" id="debug-toggle-btn">
-              <span class="action-icon"><span class="material-symbols-rounded">bug_report</span></span><span class="action-copy"><strong data-i18n="debugLogging">Debug logging</strong></span><span class="toggle" id="debug-toggle"><span></span></span>
-            </button>
-            <button class="action-row" id="copy-information-btn">
-              <span class="action-icon"><span class="material-symbols-rounded">content_copy</span></span><span class="action-copy"><strong data-i18n="copyInformation">Copy information</strong></span><span class="material-symbols-rounded action-arrow">content_copy</span>
-            </button>
-            <button class="action-row" id="report-bug-btn">
-              <span class="action-icon"><span class="material-symbols-rounded">support_agent</span></span><span class="action-copy"><strong data-i18n="reportBug">Report a bug</strong></span><span class="material-symbols-rounded action-arrow">open_in_new</span>
-            </button>
-          </div>
-        </section>
+        </div>
+        <div class="tab-panel" data-tab="modules">
         <section class="dashboard-section" id="modules-section">
           <div class="section-heading">
             <div><h2 data-i18n="loadedRuntime">Loaded modules &amp; runtime</h2></div>
@@ -137,7 +168,13 @@
             <div class="morphe-module-list" id="morphe-module-list"><div class="empty" data-i18n="loadingMorphe">Loading Morphe modules…</div></div><p class="runtime-module-note" data-i18n="runtimeCleanupNote">ReVanced and Morphe mount cleanup is controlled in Runtime behaviour.</p>
           </div>
         </section>
+        </div>
       </div>
+      <nav class="bottom-nav" role="tablist" aria-label="Sections">
+        <button type="button" class="tab-bar-item active" data-tab="home" role="tab"><span class="tab-bar-icon"><span class="material-symbols-rounded">space_dashboard</span></span><span class="tab-bar-label" data-i18n="overview">Overview</span></button>
+        <button type="button" class="tab-bar-item" data-tab="hiding" role="tab"><span class="tab-bar-icon"><span class="material-symbols-rounded">visibility_off</span></span><span class="tab-bar-label" data-i18n="hidingTab">Hiding</span></button>
+        <button type="button" class="tab-bar-item" data-tab="modules" role="tab"><span class="tab-bar-icon"><span class="material-symbols-rounded">extension</span></span><span class="tab-bar-label" data-i18n="modulesTab">Modules</span></button>
+      </nav>
     </main>
   </div>
   <div class="lang-picker" id="lang-picker" aria-hidden="true">
@@ -161,9 +198,35 @@
       <p class="report-intro" data-i18n="reportIntro">The dashboard already shows the detected runtime state. If something looks wrong or a feature is not behaving as expected, send the device and runtime information so the issue can be investigated.</p>
       <div class="report-instructions">
         <div class="report-instruction"><span class="report-step">1</span><p data-i18n="reportStep1">Tap <strong>Copy information</strong> in the Actions section, then send the copied report along with a short description of the issue to MEOWna.</p></div>
-        <div class="report-instruction"><span class="report-step">2</span><p data-i18n="reportStep2">If the problem happens on a release build (the filename does not contain <code>debug</code>), enable <strong>DEBUG LOGGING</strong> in the WebUI and reboot. After rebooting, copy the information again and send the updated report.</p></div>
+        <div class="report-instruction"><span class="report-step">2</span><p data-i18n="reportStep2">If the problem happens on a release build (the filename does not contain <code>debug</code>), install the latest <strong>debug</strong> build, reproduce the problem, then copy the information again and send the updated report.</p></div>
       </div>
       <a class="report-telegram" href="https://t.me/HelloMona" target="_blank" rel="noopener noreferrer"><span class="material-symbols-rounded">send</span data-i18n="contactTelegram">Contact MEOWna on Telegram</a>
+    </section>
+  </div>
+  <div class="report-overlay info-overlay" id="info-overlay" aria-hidden="true">
+    <button class="report-backdrop" id="info-backdrop" type="button" aria-label="Close" data-i18n-aria="close"></button>
+    <section class="report-card guide-card" role="dialog" aria-modal="true" aria-labelledby="info-title">
+      <div class="report-card-heading"><span class="report-card-icon material-symbols-rounded">help</span><button class="report-close" id="info-close" type="button" aria-label="Close"><span class="material-symbols-rounded">close</span></button></div>
+      <h2 id="info-title" data-i18n="featureGuide">Feature guide</h2>
+      <p class="report-intro" data-i18n="featureGuideIntro">A quick explanation of what every toggle and action on this dashboard does.</p>
+      <div class="guide-group-title" data-i18n="runtimeBehaviour">Runtime behaviour</div>
+      <div class="guide-list">
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">pause_circle</span></span><div class="guide-copy"><strong data-i18n="pauseRules">Pause all hiding rules</strong><small data-i18n="pauseRulesDesc">Temporarily bypass every visibility rule.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">shield</span></span><div class="guide-copy"><strong data-i18n="hideMagiskDetection">Hide Magisk detection</strong><small data-i18n="hideMagiskDetectionDesc">Invert the Magisk denylist so enrolled apps receive the hidden mount namespace. Magisk only.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">tune</span></span><div class="guide-copy"><strong data-i18n="spoofProperties">Spoof system properties</strong><small data-i18n="spoofPropertiesDesc">Apply the configured property spoofing behaviour.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">visibility_off</span></span><div class="guide-copy"><strong data-i18n="hideGsi">Hide GSI indicators</strong><small data-i18n="hideGsiDesc">Conceal Generic System Image indicators.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">folder_managed</span></span><div class="guide-copy"><strong data-i18n="fixMountInfo">Fix Zygote mountinfo leaks</strong><small data-i18n="fixMountInfoDesc">Prevent mount information from exposing unwanted details.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">map</span></span><div class="guide-copy"><strong data-i18n="hideMemoryMaps">Hide suspicious memory mappings</strong><small data-i18n="hideMemoryMapsDesc">Conceal suspicious memory mappings.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">layers_clear</span></span><div class="guide-copy"><strong data-i18n="cleanupMounts">Clean up ReVanced / Morphe mounts</strong><small data-i18n="cleanupMountsDesc">Remove exposed ReVanced and Morphe mount traces.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">font_download</span></span><div class="guide-copy"><strong data-i18n="customFonts">Load custom fonts</strong><small data-i18n="customFontsDesc">Allow custom system font loading.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">extension_off</span></span><div class="guide-copy"><strong data-i18n="hideModuleTraces">Hide module loading traces</strong><small data-i18n="hideModuleTracesDesc">Conceal traces generated during module loading.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">bug_report</span></span><div class="guide-copy"><strong data-i18n="hideFridaTraces">Hide Frida traces</strong><small data-i18n="hideFridaTracesDesc">Conceal injection traces generated by Frida.</small></div></div>
+      </div>
+      <div class="guide-group-title" data-i18n="actions">Actions</div>
+      <div class="guide-list">
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">motion_photos_paused</span></span><div class="guide-copy"><strong data-i18n="idleDetach">Idle detach</strong><small data-i18n="idleDetachDesc">Release the init ptrace attachment once zygotes are injected to reduce detectability. Turn off to keep init attached for the whole session.</small></div></div>
+        <div class="guide-item"><span class="guide-icon"><span class="material-symbols-rounded">layers_clear</span></span><div class="guide-copy"><strong data-i18n="unmountModules">Unmount modules</strong><small data-i18n="unmountModulesDesc">Let MeowZygisk unmount root &amp; module traces for denylisted apps. Turn off to leave the mounts in place for another module to handle.</small></div></div>
+      </div>
     </section>
   </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

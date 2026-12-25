@@ -34,8 +34,7 @@ PTRACER_SRCS = src/ptracer/main.c src/ptracer/monitor.c src/ptracer/ptracer.c \
 			   src/ptracer/remote_csoloader.c src/ptracer/utils.c
 MEOW_WHEEL_DIR = ../third_party/meow-wheel/src/lib
 MEOW_WHEEL_SRCS = $(MEOW_WHEEL_DIR)/elf_util.c $(MEOW_WHEEL_DIR)/hiding.c \
-			  $(MEOW_WHEEL_DIR)/main.c $(MEOW_WHEEL_DIR)/rz_daemon.c \
-			  $(MEOW_WHEEL_DIR)/utils.c
+			  $(MEOW_WHEEL_DIR)/main.c $(MEOW_WHEEL_DIR)/utils.c
 MEOW_WHEEL_OBJS = $(patsubst $(MEOW_WHEEL_DIR)/%.c,$(OBJ_DIR)/meow-wheel/%.o,$(MEOW_WHEEL_SRCS))
 MEOW_WHEEL_NAMESPACE_CFLAGS = -Dparse_mountinfo=mw_parse_mountinfo -Dswitch_mount_namespace=mw_switch_mount_namespace -Dwrite_fd=mw_write_fd -Dread_fd=mw_read_fd -Dwrite_size_t=mw_write_size_t -Dread_size_t=mw_read_size_t -Dwrite_uint32_t=mw_write_uint32_t -Dread_uint32_t=mw_read_uint32_t -Dwrite_uint8_t=mw_write_uint8_t -Dread_uint8_t=mw_read_uint8_t -Dparse_maps=mw_parse_maps -Dfree_maps=mw_free_maps -Drezygiskd_update_mns=mw_rezygiskd_update_mns -Dwrite_loop=mw_write_loop -Dread_loop=mw_read_loop
 MEOW_WHEEL_CFLAGS = -std=c18 -D_GNU_SOURCE -DIS_ZYGISK_LIB -fPIC \

@@ -25,5 +25,8 @@ allow zygote appdomain_tmpfs file *
 # INFO: Needed for Tango Zygote
 allow zygote system_lib_file file execmod
 
-# INFO: MeowWheel needs this
 allow * zygote unix_stream_socket { write read }
+
+# Permit app processes to reach ReZygiskd's socket
+allow appdomain zygisk_file sock_file write
+allow appdomain zygote unix_stream_socket connectto
