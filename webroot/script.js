@@ -250,7 +250,7 @@ async function saveFeatureSettings() {
 function renderFeatureSettings() {
   document.querySelectorAll('[data-feature-setting]').forEach(row => {
     const key = row.dataset.featureSetting;
-    const enabled = key === 'ignoring'
+       const enabled = key === 'ignoring' || key === 'disable_denylist_logic_inversion'
       ? Boolean(state.featureSettings[key])
       : !Boolean(state.featureSettings[key]);
     const ignoring = Boolean(state.featureSettings.ignoring);
