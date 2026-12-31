@@ -1580,3 +1580,8 @@ body { letter-spacing: .1px; }
 /* Build fingerprint spans the full row and wraps instead of truncating. */
 .monitor-device .device-grid { grid-template-columns: minmax(0, 1fr); }
 .monitor-device .device-item-wide strong { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+
+.module-list-status.failed { color: var(--c-error); }
+.module-list-status.partial { color: var(--c-warning); }
+.notices-list { margin: 6px 0 0; padding-left: 18px; font-size: 12.5px; line-height: 1.45; color: var(--c-text-variant, var(--c-text)); }
+.notices-list li + li { margin-top: 3px; }

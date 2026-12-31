@@ -87,7 +87,6 @@ window.MeowTranslations.zh = {
   "generateLogsDesc": "从启动日志中删除敏感信息",
   "generatingLogs": "正在生成日志…",
   "logsRunning": "脚本仍在后台运行。",
-  "debugBuildWarning": "你正在使用调试版本。此版本仅用于调试，不建议日常使用。",
   "diagnosticProblem": "出现问题",
   "diagnosticProblemDesc": "界面无法正确读取运行时信息。如果问题持续存在，请生成日志并发送给开发者。",
   "jsonReadError": "无法正确读取运行时 JSON。请生成日志并发送给开发者。",
@@ -164,4 +163,12 @@ window.MeowTranslations.zh = {
   "noSearchMatches": "没有符合搜索条件的模块。",
   "runtimePath": "运行位置",
   "settingsSaved": "设置已保存",
+  "fingerprint": "构建指纹",
+  "loadFailed": "加载失败",
+  "loadPartial": "部分加载",
+  "noticesTitle": "提示",
+  "noticeModuleFailed": "有 {n} 个模块加载失败，请查看“模块”标签页。",
+  "noticeDaemonRestart": "MeowZygisk 守护进程已重启（{detail}）。",
+  "noticeWheelCrashed": "Meow Wheel 意外停止（{detail}）。",
+  "noticeWheelMissing": "此设备没有可用的 Meow Wheel 二进制文件（{detail}）。"
 };

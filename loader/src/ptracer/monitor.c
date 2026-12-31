@@ -3,6 +3,7 @@
 #include <time.h>
 #include <errno.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/epoll.h>
 #include <sys/signalfd.h>
@@ -22,6 +23,7 @@
 #define MONITOR_MESSAGE_MAX 65536
 #define MAX_DAEMON_RESTARTS 3
 #define STATE_JSON_PATH "/data/adb/rezygisk/state.json"
+#define EVENTS_PATH "/data/adb/rezygisk/events"
 
 /* Idle-detach lifecycle (see enter_idle_state / zygote_death_callback).
    QUIESCENCE_SECONDS is how long the system must be free of new zygote
@@ -479,14 +481,14 @@ static void handle_daemon_info(struct message_reader *reader, bool is_64bit) {
 
   info.root_impl = message_read_string(reader);
   if (info.root_impl == NULL) {
-    LOGE("Malformed ReZygiskd%s info: root implementation", is_64bit ? "64" : "32");
+    LOGE("Malformed MeowZygiskd%s info: root implementation", is_64bit ? "64" : "32");
 
     return;
   }
 
   uint32_t modules_len = 0;
   if (!message_read(reader, &modules_len, sizeof(modules_len)) || modules_len > REZYGISK_MAX_MODULES) {
-    LOGE("Malformed ReZygiskd%s info: modules length", is_64bit ? "64" : "32");
+    LOGE("Malformed MeowZygiskd%s info: modules length", is_64bit ? "64" : "32");
 
     free_environment_information(&info);
 
@@ -496,7 +498,7 @@ static void handle_daemon_info(struct message_reader *reader, bool is_64bit) {
   if (modules_len > 0) {
     info.modules = calloc(modules_len, sizeof(char *));
     if (info.modules == NULL) {
-      PLOGE("calloc ReZygiskd%s modules", is_64bit ? "64" : "32");
+      PLOGE("calloc MeowZygiskd%s modules", is_64bit ? "64" : "32");
 
       free_environment_information(&info);
 
@@ -507,7 +509,7 @@ static void handle_daemon_info(struct message_reader *reader, bool is_64bit) {
   for (uint32_t i = 0; i < modules_len; i++) {
     info.modules[i] = message_read_string(reader);
     if (info.modules[i] == NULL) {
-      LOGE("Malformed ReZygiskd%s info: module %u", is_64bit ? "64" : "32", i);
+      LOGE("Malformed MeowZygiskd%s info: module %u", is_64bit ? "64" : "32", i);
 
       info.modules_len = i;
       free_environment_information(&info);
@@ -515,7 +517,7 @@ static void handle_daemon_info(struct message_reader *reader, bool is_64bit) {
       return;
     }
 
-    LOGD("ReZygiskd%s module %u: %s", is_64bit ? "64" : "32", i, info.modules[i]);
+    LOGD("MeowZygiskd%s module %u: %s", is_64bit ? "64" : "32", i, info.modules[i]);
   }
 
   info.modules_len = modules_len;
@@ -524,13 +526,13 @@ static void handle_daemon_info(struct message_reader *reader, bool is_64bit) {
   free_environment_information(target);
   *target = info;
 
-  LOGD("ReZygiskd%s root impl: %s", is_64bit ? "64" : "32", target->root_impl);
+  LOGD("MeowZygiskd%s root impl: %s", is_64bit ? "64" : "32", target->root_impl);
 }
 
 static void handle_daemon_error_info(struct message_reader *reader, bool is_64bit) {
   char *error_info = message_read_string(reader);
   if (error_info == NULL) {
-    LOGE("Malformed ReZygiskd%s error info", is_64bit ? "64" : "32");
+    LOGE("Malformed MeowZygiskd%s error info", is_64bit ? "64" : "32");
 
     return;
   }
@@ -540,7 +542,7 @@ static void handle_daemon_error_info(struct message_reader *reader, bool is_64bi
   status->daemon_error_info = error_info;
   status->daemon_reported_error = true;
 
-  LOGD("ReZygiskd%s error info: %s", is_64bit ? "64" : "32", error_info);
+  LOGD("MeowZygiskd%s error info: %s", is_64bit ? "64" : "32", error_info);
 }
 
 void rezygiskd_listener_callback() {
@@ -661,7 +663,7 @@ void rezygiskd_listener_callback() {
       }
       case DAEMON64_SET_INFO:
       case DAEMON32_SET_INFO: {
-        LOGD("Received ReZygiskd%s info", cmd == DAEMON64_SET_INFO ? "64" : "32");
+        LOGD("Received MeowZygiskd%s info", cmd == DAEMON64_SET_INFO ? "64" : "32");
 
         handle_daemon_info(&reader, cmd == DAEMON64_SET_INFO);
         update_status(NULL);
@@ -670,7 +672,7 @@ void rezygiskd_listener_callback() {
       }
       case DAEMON64_SET_ERROR_INFO:
       case DAEMON32_SET_ERROR_INFO: {
-        LOGD("Received ReZygiskd%s error info", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32");
+        LOGD("Received MeowZygiskd%s error info", cmd == DAEMON64_SET_ERROR_INFO ? "64" : "32");
 
         handle_daemon_error_info(&reader, cmd == DAEMON64_SET_ERROR_INFO);
         update_status(NULL);
@@ -730,7 +732,7 @@ static bool ensure_daemon_created(bool is_64bit) {
   struct rezygiskd_status *status = is_64bit ? &status64 : &status32;
   if (status->daemon_pid != -1) {
     if (status->daemon_running) {
-      LOGI("ReZygiskd%s already running", is_64bit ? "64" : "32");
+      LOGI("MeowZygiskd%s already running", is_64bit ? "64" : "32");
 
       return true;
     }
@@ -739,12 +741,19 @@ static bool ensure_daemon_created(bool is_64bit) {
     if (status->daemon_reported_error || status->daemon_restarts >= MAX_DAEMON_RESTARTS) return false;
 
     status->daemon_restarts++;
-    LOGW("Restarting ReZygiskd%s (attempt %d/%d)", is_64bit ? "64" : "32", status->daemon_restarts, MAX_DAEMON_RESTARTS);
+    LOGW("Restarting MeowZygiskd%s (attempt %d/%d)", is_64bit ? "64" : "32", status->daemon_restarts, MAX_DAEMON_RESTARTS);
+
+    /* INFO: Surface the restart in the WebUI, which has no access to the logs. */
+    int event_fd = open(EVENTS_PATH, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (event_fd >= 0) {
+      dprintf(event_fd, "daemon_restart %s-bit attempt %d/%d\n", is_64bit ? "64" : "32", status->daemon_restarts, MAX_DAEMON_RESTARTS);
+      close(event_fd);
+    }
   }
 
   pid_t pid = fork();
   if (pid < 0) {
-    PLOGE("create ReZygiskd%s", is_64bit ? "64" : "32");
+    PLOGE("create MeowZygiskd%s", is_64bit ? "64" : "32");
 
     return false;
   }
@@ -755,7 +764,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     const char *daemon_name = is_64bit ? "./bin/zygiskd64" : "./bin/zygiskd32";
     execl(daemon_name, daemon_name, NULL);
 
-    PLOGE("exec ReZygiskd%s failed", is_64bit ? "64" : "32");
+    PLOGE("exec MeowZygiskd%s failed", is_64bit ? "64" : "32");
 
     _exit(1);
   }
@@ -809,7 +818,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     }                                                                 \
                                                                       \
     if (!ensure_daemon_created(is_64)) {                              \
-      LOGW("ReZygiskd " #abi "-bit not running, stop injecting");     \
+      LOGW("MeowZygiskd " #abi "-bit not running, stop injecting");     \
                                                                       \
       tracing_state = STOPPING;                                       \
       monitor_stop_reason = "ReZygiskd not running";                  \
@@ -838,7 +847,7 @@ static bool ensure_daemon_created(bool is_64bit) {
     }                                                              \
                                                                    \
     if (!ensure_daemon_created(false)) {                           \
-      LOGW("ReZygiskd 32-bit not running, stop injecting");        \
+      LOGW("MeowZygiskd 32-bit not running, stop injecting");        \
                                                                    \
       tracing_state = STOPPING;                                    \
       monitor_stop_reason = "ReZygiskd not running";               \
@@ -1212,11 +1221,11 @@ static bool append_text(char *dst, size_t size, const char *src) {
                                                                                      \
     if (!status ## suffix.zygote_injected && !status ## suffix.daemon_running) {     \
       if (status ## suffix.daemon_error_info) {                                      \
-        APPEND_STATUS("(ReZygiskd: ");                                               \
+        APPEND_STATUS("(MeowZygiskd: ");                                               \
         APPEND_STATUS(status ## suffix.daemon_error_info);                           \
         APPEND_STATUS(")");                                                          \
       } else {                                                                       \
-        APPEND_STATUS("(ReZygiskd: not running)");                                   \
+        APPEND_STATUS("(MeowZygiskd: not running)");                                   \
       }                                                                              \
     }                                                                                \
   }
@@ -1410,7 +1419,7 @@ static bool prepare_environment() {
 }
 
 void init_monitor() {
-  LOGI("ReZygisk %s", ZKSU_VERSION);
+  LOGI("MeowZygisk %s", ZKSU_VERSION);
 
   if (!prepare_environment()) exit(1);
 
@@ -1470,7 +1479,7 @@ void init_monitor() {
   free_environment_information(&environment_information64);
   free_environment_information(&environment_information32);
 
-  LOGI("Terminating ReZygisk monitor");
+  LOGI("Terminating MeowZygisk monitor");
 }
 
 int send_control_command(enum rezygiskd_command cmd) {

@@ -61,7 +61,10 @@
           <div class="hero-leading"><span class="material-symbols-rounded" id="hero-icon">verified</span></div>
           <div class="hero-copy"><div class="hero-label" id="hero-label">Checking Meow Zygisk</div><h2 id="hero-title">Reading runtime state...</h2><p id="hero-description">The dashboard reads the monitor state directly from the device.</p></div>
         </section>
-        <div class="debug-warning" id="debug-warning" hidden></div>
+        <section class="recovery-card notices-card" id="notices-card" hidden>
+          <div class="recovery-icon"><span class="material-symbols-rounded">help</span></div>
+          <div class="recovery-copy"><strong data-i18n="noticesTitle">Heads up</strong><ul class="notices-list" id="notices-list"></ul></div>
+        </section>
         <section class="recovery-card" id="recovery-card" hidden>
           <div class="recovery-icon"><span class="material-symbols-rounded">health_and_safety</span></div>
           <div class="recovery-copy"><strong data-i18n="diagnosticProblem">Something went wrong</strong><span id="recovery-message" data-i18n="diagnosticProblemDesc">The UI could not read the runtime information correctly.</span></div>

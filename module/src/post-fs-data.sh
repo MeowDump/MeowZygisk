@@ -15,6 +15,23 @@ cd "$MODDIR"
 
 rm -f /data/adb/treat_wheel/status
 
+# INFO: Some Magisk setups do not end up applying this module's sepolicy.rule (zygote then gets
+#         denied access to /data/adb and cannot load Zygisk modules). Re-apply the rules live,
+#         one statement at a time so that an unknown type on this device can't skip the rest.
+#         Applying an already-present rule is a no-op.
+SEPOLICY_OK=0
+SEPOLICY_FAIL=0
+if [ -z "$KSU" ] && [ -z "$APATCH" ] && command -v magiskpolicy >/dev/null 2>&1 && [ -f "$MODDIR/sepolicy.rule" ]; then
+  while IFS= read -r rule || [ -n "$rule" ]; do
+    case "$rule" in ''|'#'*) continue ;; esac
+    if magiskpolicy --live "$rule" >/dev/null 2>&1; then
+      SEPOLICY_OK=$((SEPOLICY_OK + 1))
+    else
+      SEPOLICY_FAIL=$((SEPOLICY_FAIL + 1))
+    fi
+  done < "$MODDIR/sepolicy.rule"
+fi
+
 create_sys_perm() {
   mkdir -p "$1"
   chmod 555 "$1"
@@ -25,6 +42,11 @@ export TMP_PATH=/data/adb/rezygisk
 rm -rf "$TMP_PATH"
 
 create_sys_perm $TMP_PATH
+
+# INFO: Events are read by the WebUI (/data/adb/rezygisk/events), one "<code> <detail>" per line.
+if [ $((SEPOLICY_OK + SEPOLICY_FAIL)) -gt 0 ]; then
+  echo "sepolicy applied=$SEPOLICY_OK failed=$SEPOLICY_FAIL" >> "$TMP_PATH/events"
+fi
 
 if [ "$DEBUG" = true ]; then
   touch "$TMP_PATH/debugging"

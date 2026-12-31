@@ -60,7 +60,7 @@ static int rezygiskd_connect(uint8_t retry) {
 /* TODO: We should unify all of those */
 #define safe_write(fn, name, ret_type)             \
   if (fn == -1) {                                  \
-    LOGE("Failed to write " name " to ReZygiskd"); \
+    LOGE("Failed to write " name " to MeowZygiskd"); \
                                                    \
     close(fd);                                     \
                                                    \
@@ -69,7 +69,7 @@ static int rezygiskd_connect(uint8_t retry) {
 
 #define safe_read(fn, name, ret_type)               \
   if (fn == -1) {                                   \
-    LOGE("Failed to read " name " from ReZygiskd"); \
+    LOGE("Failed to read " name " from MeowZygiskd"); \
                                                     \
     close(fd);                                      \
                                                     \
@@ -238,7 +238,7 @@ bool rezygiskd_read_modules(struct zygisk_modules *modules) {
   safe_read(read_size_t(fd, &len), "modules count", return false);
 
   if (len > REZYGISK_MAX_MODULES) {
-    LOGE("ReZygiskd returned too many modules: %zu", len);
+    LOGE("MeowZygiskd returned too many modules: %zu", len);
 
     close(fd);
 

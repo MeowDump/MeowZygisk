@@ -1078,7 +1078,7 @@ static void rz_fork_post(struct zygisk_context *ctx __attribute__((unused))) {
 static bool load_modules_only(void) {
   struct zygisk_modules ms;
   if (!rezygiskd_read_modules(&ms)) {
-    LOGE("Failed to read modules from ReZygiskd");
+    LOGE("Failed to read modules from MeowZygiskd");
 
     return false;
   }
@@ -1089,7 +1089,7 @@ static bool load_modules_only(void) {
   }
 
   if (ms.modules_count > REZYGISK_MAX_MODULES) {
-    LOGE("ReZygiskd returned too many modules: %zu", ms.modules_count);
+    LOGE("MeowZygiskd returned too many modules: %zu", ms.modules_count);
     free_modules(&ms);
     return false;
   }
@@ -1322,6 +1322,13 @@ static void rz_app_specialize_pre(struct zygisk_context *ctx) {
 static void rz_app_specialize_post(struct zygisk_context *ctx) {
   rz_run_modules_post(ctx);
 
+  /* INFO: Magisk's own Zygisk sets this after specialization, and its manager app reads it
+             through System.getenv(). Setting it here as well, not only in preSpecialize,
+             keeps the manager's "Zygisk enabled" detection working on ROMs where the
+             environment is rebuilt while the process is being specialized. */
+  if ((ctx->info_flags & PROCESS_IS_MANAGER) == PROCESS_IS_MANAGER)
+    setenv("ZYGISK_ENABLED", "1", 1);
+
   rz_release_process_name(ctx);
   g_ctx = NULL;
 }
@@ -1546,7 +1553,7 @@ static void hook_unloader(void) {
     meow_wheel_zygote_init();
   }
 
-  LOGD("ReZygisk unloader hooked successfully");
+  LOGD("MeowZygisk unloader hooked successfully");
 }
 
 static void unhook_functions(void) {

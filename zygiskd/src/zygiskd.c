@@ -741,6 +741,17 @@ void zygiskd_start(char *restrict argv[]) {
           module->companion = -1;
         }
 
+        /* INFO: The Zygote library only asks for a module's removal when it failed to load it
+                   there, so remember that for the WebUI, which would otherwise keep showing the
+                   module as injected. One "<bits> <module>" line per failure. */
+        if (module->name) {
+          int failed_fd = open(TMP_PATH "/load_failed", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+          if (failed_fd >= 0) {
+            dprintf(failed_fd, "%s %s\n", LP_SELECT("32", "64"), module->name);
+            close(failed_fd);
+          }
+        }
+
         free(module->name);
         module->name = NULL;
 

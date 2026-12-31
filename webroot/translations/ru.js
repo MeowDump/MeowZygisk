@@ -87,7 +87,6 @@ window.MeowTranslations.ru = {
   "generateLogsDesc": "Удалить конфиденциальную информацию из журнала загрузки",
   "generatingLogs": "Создание логов…",
   "logsRunning": "Скрипт всё ещё работает в фоне.",
-  "debugBuildWarning": "Вы используете отладочную сборку. Она предназначена только для отладки и не рекомендуется для повседневного использования.",
   "diagnosticProblem": "Что-то пошло не так",
   "diagnosticProblemDesc": "Интерфейс не смог корректно прочитать данные среды выполнения. Создайте логи и отправьте их разработчику, если проблема сохраняется.",
   "jsonReadError": "Не удалось корректно прочитать JSON среды выполнения. Создайте логи и отправьте их разработчику.",
@@ -164,4 +163,12 @@ window.MeowTranslations.ru = {
   "noSearchMatches": "Нет модулей, соответствующих запросу.",
   "runtimePath": "Расположение среды",
   "settingsSaved": "Настройки сохранены",
+  "fingerprint": "Отпечаток сборки",
+  "loadFailed": "Не удалось загрузить",
+  "loadPartial": "Загружен частично",
+  "noticesTitle": "Внимание",
+  "noticeModuleFailed": "Не удалось загрузить модулей: {n}. См. вкладку «Модули».",
+  "noticeDaemonRestart": "Демон MeowZygisk был перезапущен ({detail}).",
+  "noticeWheelCrashed": "Meow Wheel неожиданно остановился ({detail}).",
+  "noticeWheelMissing": "Для этого устройства нет бинарного файла Meow Wheel ({detail})."
 };

@@ -134,7 +134,7 @@ $(MODULE_DONE): $(LOADER_DONE) $(ZYGISKD_DONE) $(WHEEL_DONE) $(MODULE_INPUTS)
 	done
 
 	@echo "Copying DebugAssistant scripts..."; \
-	cp module/src/action.sh $(MODULE_OUT)/action.sh; \
+	$(if $(filter debug,$(BUILD_TYPE)),cp module/src/action.sh $(MODULE_OUT)/action.sh; ,)\
 	cp module/src/mda.sh $(MODULE_OUT)/mda.sh
 
 	@echo "Copying binaries..."

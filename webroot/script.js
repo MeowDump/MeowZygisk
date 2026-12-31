@@ -99,6 +99,8 @@ const state = {
     selinux: '—',
     abi: '—'
   },
+  failedModules: new Set(),
+  events: [],
   debugEnabled: false,
   debugBuild: false,
   idleDetachEnabled: true,
@@ -151,14 +153,20 @@ function architectureKeys(runtime) {
 function modulesFor(runtime, key) {
   return Array.isArray(runtime?.rezygiskd?.[key]?.modules) ? runtime.rezygiskd[key].modules : [];
 }
+function isModuleFailed(key, name) {
+  return state.failedModules.has(key + ' ' + name);
+}
 function moduleInventory(runtime) {
   const map = new Map();
   for (const key of ['64', '32']) {
     for (const name of modulesFor(runtime, key)) {
-      if (!map.has(name)) map.set(name, { name, a64: false, a32: false });
-      map.get(name)[key === '64' ? 'a64' : 'a32'] = true;
+      if (!map.has(name)) map.set(name, { name, a64: false, a32: false, f64: false, f32: false });
+      const entry = map.get(name);
+      if (isModuleFailed(key, name)) entry[key === '64' ? 'f64' : 'f32'] = true;
+      else entry[key === '64' ? 'a64' : 'a32'] = true;
     }
   }
+  for (const entry of map.values()) entry.failed = !entry.a64 && !entry.a32;
   return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 function classifyAbis(value) {
@@ -443,7 +451,25 @@ async function loadVersion() {
   const match = prop.match(/^version=(.*)$/m);
   state.version = match ? match[1].trim() : '—';
 }
+async function loadDiagnostics() {
+  /* One shell call for both files. load_failed: "<bits> <module>" per module the Zygote could not
+     load. events: "<code> <detail>" per notable event recorded by the module scripts and monitor. */
+  const r = await run('for f in load_failed events; do echo "##$f"; /system/bin/cat /data/adb/rezygisk/$f 2>/dev/null; done');
+  const sections = { load_failed: [], events: [] };
+  let current = null;
+  for (const line of (r.stdout || '').split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('##')) { current = sections[trimmed.slice(2)] || null; continue; }
+    if (current && trimmed) current.push(trimmed);
+  }
+  state.failedModules = new Set(sections.load_failed);
+  state.events = sections.events.map(line => {
+    const space = line.indexOf(' ');
+    return space < 0 ? { code: line, detail: '' } : { code: line.slice(0, space), detail: line.slice(space + 1) };
+  });
+}
 async function loadRuntime() {
+  await loadDiagnostics();
   const raw = await readFile('/data/adb/rezygisk/state.json');
   state.rawState = raw || '';
   state.runtimeError = '';
@@ -481,10 +507,6 @@ function setHero(status) {
   $('hero-label').style.color = status.kind === 'ok' ? 'var(--c-success)' : status.kind === 'warn' ? 'var(--c-warning)' : 'var(--c-error)';
   $('hero-title').textContent = status.title;
   $('hero-description').textContent = status.desc;
-  const warning = $('debug-warning');
-  warning.hidden = !state.debugBuild;
-  warning.textContent = state.debugBuild ? t('debugBuildWarning') : '';
-  card.classList.toggle('has-debug-warning', state.debugBuild);
 }
 function renderMetrics(runtime) {
   const keys = architectureKeys(runtime);
@@ -505,7 +527,7 @@ function renderArchitectures(runtime) {
   $('arch-grid').innerHTML = keys.map(key => {
     const daemon = Number(runtime?.rezygiskd?.[key]?.state) === 1;
     const injected = isInjected(runtime, key);
-    const mods = modulesFor(runtime, key);
+    const mods = modulesFor(runtime, key).filter(name => !isModuleFailed(key, name));
     const stateClass = injected && daemon ? 'ok' : daemon || injected ? 'warning' : 'error';
     const stateText = injected && daemon ? t('ready') : daemon ? t('daemonOnly') : injected ? t('injected') : t('notReadyShort');
     return '<div class="runtime-arch-row"><strong class="runtime-arch-name">' + archName(key) + '</strong><span class="runtime-arch-separator">|</span><span class="runtime-arch-count">' + localizeDigits(mods.length) + ' ' + t('modules') + '</span><span class="runtime-arch-separator">|</span><span class="runtime-status ' + stateClass + '">' + stateText + '</span></div>';
@@ -516,9 +538,31 @@ function renderModules(runtime) {
   const query = ($('module-search')?.value || '').trim().toLowerCase();
   const visible = modules.filter(module => module.name.toLowerCase().includes(query));
   $('module-table').innerHTML = visible.length ? visible.map(module => {
-    const arches = [module.a64 ? '64-bit' : '', module.a32 ? '32-bit' : ''].filter(Boolean).join(' · ') || '—';
-    return '<div class="module-list-row"><span class="module-list-icon material-symbols-rounded">extension</span><div class="module-list-copy"><strong title="' + escapeHtml(module.name) + '">' + escapeHtml(module.name) + '</strong></div><span class="module-list-arches">' + arches + '</span><span class="module-list-status"><i></i>' + t('injected') + '</span></div>';
+    const arches = [module.a64 ? '64-bit' : '', module.a32 ? '32-bit' : ''].filter(Boolean).join(' · ') || [module.f64 ? '64-bit' : '', module.f32 ? '32-bit' : ''].filter(Boolean).join(' · ') || '—';
+    const partial = !module.failed && (module.f64 || module.f32);
+    const statusClass = module.failed ? ' failed' : partial ? ' partial' : '';
+    const statusText = module.failed ? t('loadFailed') : partial ? t('loadPartial') : t('injected');
+    return '<div class="module-list-row"><span class="module-list-icon material-symbols-rounded">extension</span><div class="module-list-copy"><strong title="' + escapeHtml(module.name) + '">' + escapeHtml(module.name) + '</strong></div><span class="module-list-arches">' + arches + '</span><span class="module-list-status' + statusClass + '"><i></i>' + statusText + '</span></div>';
   }).join('') : '<div class="module-empty">' + (modules.length ? t('noSearchMatches') : t('noModulesReported')) + '</div>';
+}
+const WARNING_EVENTS = { daemon_restart: 'noticeDaemonRestart', wheel_crashed: 'noticeWheelCrashed', wheel_missing: 'noticeWheelMissing' };
+function renderNotices() {
+  const card = $('notices-card');
+  if (!card) return;
+  const items = [];
+  const failed = moduleInventory(state.runtime).filter(m => m.failed || m.f64 || m.f32).length;
+  if (failed) items.push(t('noticeModuleFailed').replace('{n}', localizeDigits(failed)));
+  const seen = new Set();
+  for (const event of state.events) {
+    const key = WARNING_EVENTS[event.code];
+    if (!key) continue;
+    const text = t(key).replace('{detail}', event.detail);
+    if (seen.has(text)) continue;
+    seen.add(text);
+    items.push(text);
+  }
+  card.hidden = !items.length;
+  $('notices-list').innerHTML = items.map(text => '<li>' + escapeHtml(text) + '</li>').join('');
 }
 function renderRecovery() {
   const card = $('recovery-card');
@@ -533,6 +577,7 @@ function render() {
   renderArchitectures(state.runtime);
   renderModules(state.runtime);
   renderRecovery();
+  renderNotices();
   $('brand-version').textContent = state.version === '—' ? t('standaloneZygisk') : 'v' + state.version;
   $('sidebar-status').textContent = status.label;
   $('device-fingerprint').textContent = state.device.fingerprintShort || '—';
@@ -588,7 +633,9 @@ function diagnosticReport() {
     'MeowZygisk daemon:',
     daemonState,
     'Root implementation: ' + (state.runtime?.root || 'Unknown'),
-    'Loaded modules:     ' + (modules.map(m => m.name).join(', ') || 'None'),
+    'Loaded modules:     ' + (modules.filter(m => !m.failed).map(m => m.name).join(', ') || 'None'),
+    'Failed modules:     ' + (modules.filter(m => m.failed || m.f64 || m.f32).map(m => m.name + (m.failed ? '' : ' (' + [m.f64 ? '64-bit' : '', m.f32 ? '32-bit' : ''].filter(Boolean).join(', ') + ')')).join(', ') || 'None'),
+    'Events:            ' + (state.events.map(e => e.code + (e.detail ? ' (' + e.detail + ')' : '')).join('; ') || 'None'),
     '',
     'Debug build: ' + (state.debugBuild ? 'Yes' : 'No'),
     'Debug logging: ' + (state.debugEnabled ? t('enabled') : t('disabled')),

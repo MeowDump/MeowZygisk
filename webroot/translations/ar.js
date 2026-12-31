@@ -87,7 +87,6 @@ window.MeowTranslations.ar = {
   "generateLogsDesc": "إزالة المعلومات الحساسة من سجل الإقلاع",
   "generatingLogs": "جارٍ إنشاء السجلات…",
   "logsRunning": "لا يزال السكربت يعمل في الخلفية.",
-  "debugBuildWarning": "أنت تستخدم إصدار تصحيح. هذا الإصدار مخصص للتصحيح فقط ولا يُنصح باستخدامه يومياً.",
   "diagnosticProblem": "حدث خطأ ما",
   "diagnosticProblemDesc": "تعذر على الواجهة قراءة معلومات التشغيل بشكل صحيح. أنشئ السجلات وأرسلها إلى المطور إذا استمرت المشكلة.",
   "jsonReadError": "تعذر قراءة ملف JSON الخاص بالتشغيل بشكل صحيح. أنشئ السجلات وأرسلها إلى المطور.",
@@ -164,4 +163,12 @@ window.MeowTranslations.ar = {
   "noSearchMatches": "لا توجد وحدات تطابق البحث.",
   "runtimePath": "موقع التشغيل",
   "settingsSaved": "تم حفظ الإعدادات",
+  "fingerprint": "البصمة",
+  "loadFailed": "فشل التحميل",
+  "loadPartial": "تم تحميله جزئيًا",
+  "noticesTitle": "تنبيه",
+  "noticeModuleFailed": "تعذّر تحميل {n} وحدة. راجع تبويب الوحدات.",
+  "noticeDaemonRestart": "تمت إعادة تشغيل خدمة MeowZygisk ({detail}).",
+  "noticeWheelCrashed": "توقف Meow Wheel بشكل غير متوقع ({detail}).",
+  "noticeWheelMissing": "لا يوجد ملف تنفيذي لـ Meow Wheel لهذا الجهاز ({detail})."
 };
